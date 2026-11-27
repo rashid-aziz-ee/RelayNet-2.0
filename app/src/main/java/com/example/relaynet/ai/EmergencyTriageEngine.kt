@@ -1,116 +1,173 @@
 package com.example.relaynet.ai
 
+import java.util.Locale
+
 data class TriageResult(
     val category: String,       // "SECURITY", "ACCIDENT", "MEDICAL", "FIRE", "DAMAGE", "TRAPPED", "CHAT"
     val urgencyLevel: String,   // "CRITICAL", "HIGH", "NORMAL"
     val badgeIcon: String,      // "🚨", "💥", "🚑", "🔥", "🏚️", "🧱", "🆘", "💬"
-    val summary: String
+    val summary: String,
+    val isEmergency: Boolean = urgencyLevel != "NORMAL"
 )
 
 /**
  * Intelligent Edge NLP Triage Engine running 100% locally on device (Zero Internet, Zero Cloud).
- * Combines Morphological Root-Stemming, Typo-Tolerant Fuzzy Levenshtein Distance Matching,
- * and Comprehensive Bilingual Emergency Lexicons (English + Roman Urdu).
+ * Uses exact token-boundary matching and multi-token semantic phrase analysis
+ * to ensure zero false positives on common words (e.g., "will", "first", "can", "hardware", "jaise", "aage").
  */
 object EmergencyTriageEngine {
 
-    // 1. Security, Crime, Kidnapping & Hostage Threats (CRITICAL)
+    // Unambiguous, high-specificity single emergency keywords (Exact word matches only)
     private val SECURITY_KEYWORDS = setOf(
-        "kidnap", "kinap", "hostag", "abduct", "agva", "aghwa", "gun", "weapon", "shoot",
-        "firing", "goli", "attack", "hamla", "terror", "dacoit", "robber", "chori", "dakoo",
-        "threat", "danger", "khatra", "kill", "murder", "qatal", "ransom", "snatch", "bhatta",
-        "extort", "assault", "bomb", "blast", "hostage"
+        "kidnap", "kidnapped", "abduct", "abducted", "hostage", "terrorist", "dacoit",
+        "robber", "dakoo", "qatal", "bhatta", "extortion", "assault", "ambush"
     )
 
-    // 2. Accidents, Crashes & Vehicular Collisions (CRITICAL)
     private val ACCIDENT_KEYWORDS = setOf(
-        "accident", "accid", "crash", "collis", "hit", "takar", "takkar", "overturn",
-        "pulat", "derail", "wreck", "run over", "truck", "vehicle", "highway", "gari"
+        "accident", "accidents", "collision", "overturned", "takkur", "takkar", "derailment"
     )
 
-    // 3. Medical, Casualties & Bodily Harm (CRITICAL)
     private val MEDICAL_KEYWORDS = setOf(
-        "blood", "injur", "wound", "bleed", "doctor", "zakhmi", "chot", "dard", "pain",
-        "hurt", "unconscious", "behosh", "faint", "heart", "oxygen", "dawa", "ambulance",
-        "casualty", "patient", "fracture", "cpr", "hospital", "sick", "ill", "marz",
-        "poison", "zeher", "saans", "breath", "cardiac", "stroke"
+        "ambulance", "unconscious", "behosh", "fracture", "paramedic", "cardiac",
+        "stroke", "casualty", "casualties", "trauma", "bleeding"
     )
 
-    // 4. Fire, Thermal Hazards & Explosions (CRITICAL)
     private val FIRE_KEYWORDS = setOf(
-        "fire", "smoke", "aag", "dhuan", "flame", "jal", "burn", "blast",
-        "dhamaka", "explosion", "spark", "cylinder", "pyro", "heat", "short circuit",
-        "blaze", "gas leak"
+        "explosion", "explosions", "dhamaka", "ignited", "blaze", "firestorm"
     )
 
-    // 5. Structural Damage, Earthquakes & Building Collapse (HIGH)
     private val DAMAGE_KEYWORDS = setOf(
-        "damag", "damae", "destruct", "collaps", "earthquake", "zalzala", "quake",
-        "landslid", "crack", "malba", "debris", "shatter", "tuta", "toot", "cave in",
-        "sinkhole", "roof", "chath", "diwar", "wall", "building", "pillar"
+        "earthquake", "zalzala", "landslide", "landslides", "sinkhole", "collapsed", "debris"
     )
 
-    // 6. Trapped, Entrapment & Flood/Water Rescue (HIGH)
     private val TRAPPED_KEYWORDS = setOf(
-        "trap", "stuck", "phanse", "phansa", "phansi", "underground", "basement", "locked",
-        "gir", "gira", "help", "madad", "bachao", "rescue", "drown", "doob", "flood",
-        "sailab", "stranded", "water rising"
+        "entrapment", "suffocating", "submerged"
     )
 
-    // Core target words for fuzzy Levenshtein distance check (tolerance for panic typos)
+    // Multi-Word Distress Intent Phrases (Natural Sentence Understanding with word boundaries)
+    private val DISTRESS_PHRASES_CRITICAL = listOf(
+        "medical assistance", "need doctor", "need ambulance", "need medic",
+        "first aid", "send help", "urgent help", "critical condition",
+        "unconscious person", "heart attack", "heavy bleeding", "bleeding profusely",
+        "someone is injured", "person hurt", "emergency rescue", "fire in building",
+        "cant breathe", "can't breathe", "suffocating", "severe pain",
+        "bachao", "khoon nikal", "behosh ho", "madad karo", "emergency hai", "aag lagi",
+        "chot lag gayi", "zakhmi ho gaye", "doctor chahiye", "ambulance bulao",
+        "gari ulti", "gari takkar", "gari crash"
+    )
+
+    private val DISTRESS_PHRASES_HIGH = listOf(
+        "trapped under", "stuck inside", "water rising", "landslide blocked",
+        "roof collapsed", "under rubble", "phansa hua", "fans gaye", "rasta band",
+        "sailab aa gaya", "out of water", "cannot escape", "short circuit",
+        "gas leak", "cylinder blast"
+    )
+
+    // Typo-tolerant anchors for specific unambiguous long emergency words
     private val FUZZY_ANCHORS = mapOf(
-        "kidnap" to "SECURITY",
         "kidnapped" to "SECURITY",
         "accident" to "ACCIDENT",
-        "crash" to "ACCIDENT",
         "collision" to "ACCIDENT",
-        "damage" to "DAMAGE",
-        "damaged" to "DAMAGE",
-        "collapse" to "DAMAGE",
-        "injury" to "MEDICAL",
-        "injured" to "MEDICAL",
-        "emergency" to "MEDICAL",
-        "hospital" to "MEDICAL",
-        "bleeding" to "MEDICAL"
+        "ambulance" to "MEDICAL",
+        "unconscious" to "MEDICAL",
+        "earthquake" to "DAMAGE"
     )
 
     fun classifyEmergency(text: String): TriageResult {
-        // Bypass Walkie-Talkie Voice payload (base64 audio) to avoid false keyword triggering
-        if (text.startsWith("🎤 VOICE")) {
+        // Bypass Walkie-Talkie Voice payload (base64 audio) or transient stream packets
+        if (text.startsWith("🎤") || text.startsWith("📞")) {
             return TriageResult(
                 category = "CHAT",
                 urgencyLevel = "NORMAL",
                 badgeIcon = "🎙️",
-                summary = "Normal Mesh Message"
+                summary = "Voice Transmission"
             )
         }
 
-        val lower = text.lowercase()
-        val tokens = lower.split(Regex("[\\s,;:.!?\\-_()\\[\\]{}]+")).filter { it.isNotEmpty() }
+        // 1. Check explicit SOS tags
+        if (text.startsWith("🆘") || text.contains("EMERGENCY BROADCAST")) {
+            return TriageResult(
+                category = "BROADCAST_SOS",
+                urgencyLevel = "CRITICAL",
+                badgeIcon = "🆘",
+                summary = "EMERGENCY BROADCAST"
+            )
+        }
+        if (text.startsWith("⚠️")) {
+            return TriageResult(
+                category = "HAZARD_ALERT",
+                urgencyLevel = "HIGH",
+                badgeIcon = "⚠️",
+                summary = "HIGH PRIORITY HAZARD"
+            )
+        }
 
-        // 1. Direct or Stem Matching across categories
-        val hasSecurity = matchesCategory(lower, tokens, SECURITY_KEYWORDS)
-        val hasAccident = matchesCategory(lower, tokens, ACCIDENT_KEYWORDS)
-        val hasMedical = matchesCategory(lower, tokens, MEDICAL_KEYWORDS)
-        val hasFire = matchesCategory(lower, tokens, FIRE_KEYWORDS)
-        val hasDamage = matchesCategory(lower, tokens, DAMAGE_KEYWORDS)
-        val hasTrapped = matchesCategory(lower, tokens, TRAPPED_KEYWORDS)
+        val lower = text.lowercase(Locale.ROOT).trim()
+        val tokens = lower.split(Regex("[^a-zA-Z0-9]+")).filter { it.isNotEmpty() }
+        val tokenSet = tokens.toSet()
 
-        // 2. Fuzzy Anchor Matching (typos like "kinapped", "damae", "acident")
+        // 2. Semantic Multi-Word Phrase Check (Exact whole phrase containment)
+        for (phrase in DISTRESS_PHRASES_CRITICAL) {
+            if (containsWholePhrase(lower, phrase)) {
+                val cat = when {
+                    phrase.contains("fire") || phrase.contains("aag") -> "FIRE"
+                    phrase.contains("ambulance") || phrase.contains("doctor") || phrase.contains("medic") ||
+                    phrase.contains("first aid") || phrase.contains("bleed") || phrase.contains("injured") ||
+                    phrase.contains("pain") || phrase.contains("khoon") || phrase.contains("behosh") ||
+                    phrase.contains("assistance") -> "MEDICAL"
+                    else -> "MEDICAL"
+                }
+                val icon = if (cat == "FIRE") "🔥" else "🚑"
+                return TriageResult(
+                    category = cat,
+                    urgencyLevel = "CRITICAL",
+                    badgeIcon = icon,
+                    summary = if (cat == "FIRE") "AI DETECTED: Fire Hazard" else "AI DETECTED: Medical / Casualty Risk"
+                )
+            }
+        }
+
+        for (phrase in DISTRESS_PHRASES_HIGH) {
+            if (containsWholePhrase(lower, phrase)) {
+                return TriageResult(
+                    category = "TRAPPED",
+                    urgencyLevel = "HIGH",
+                    badgeIcon = "🧱",
+                    summary = "AI DETECTED: Entrapment / Hazard"
+                )
+            }
+        }
+
+        // 3. Composite Intent: explicit need/want + life-saving target
+        val hasNeed = tokenSet.contains("need") || tokenSet.contains("chahiye") || tokenSet.contains("urgent")
+        val hasTarget = tokenSet.contains("doctor") || tokenSet.contains("ambulance") || tokenSet.contains("medic") ||
+                        tokenSet.contains("madad") || tokenSet.contains("blood") || tokenSet.contains("rescue")
+        if (hasNeed && hasTarget) {
+            return TriageResult(
+                category = "MEDICAL",
+                urgencyLevel = "CRITICAL",
+                badgeIcon = "🚑",
+                summary = "AI DETECTED: Medical / Urgent Assistance"
+            )
+        }
+
+        // 4. Exact Token-Set Matching (Zero false positives on substring occurrences like "will", "first", "can")
+        val hasSecurity = tokens.any { SECURITY_KEYWORDS.contains(it) }
+        val hasAccident = tokens.any { ACCIDENT_KEYWORDS.contains(it) }
+        val hasMedical = tokens.any { MEDICAL_KEYWORDS.contains(it) }
+        val hasFire = tokens.any { FIRE_KEYWORDS.contains(it) }
+        val hasDamage = tokens.any { DAMAGE_KEYWORDS.contains(it) }
+        val hasTrapped = tokens.any { TRAPPED_KEYWORDS.contains(it) }
+
+        // 5. Fuzzy Anchors for specific severe typos on long words
         val fuzzyCategory = checkFuzzyAnchors(tokens)
 
         return when {
-            hasSecurity || fuzzyCategory == "SECURITY" -> TriageResult(
-                category = "SECURITY",
+            hasFire -> TriageResult(
+                category = "FIRE",
                 urgencyLevel = "CRITICAL",
-                badgeIcon = "🚨",
-                summary = "AI DETECTED: Security / Kidnap / Threat Risk"
-            )
-            hasAccident || fuzzyCategory == "ACCIDENT" -> TriageResult(
-                category = "ACCIDENT",
-                urgencyLevel = "CRITICAL",
-                badgeIcon = "💥",
-                summary = "AI DETECTED: Accident / Collision Emergency"
+                badgeIcon = "🔥",
+                summary = "AI DETECTED: Fire Hazard"
             )
             hasMedical || fuzzyCategory == "MEDICAL" -> TriageResult(
                 category = "MEDICAL",
@@ -118,29 +175,29 @@ object EmergencyTriageEngine {
                 badgeIcon = "🚑",
                 summary = "AI DETECTED: Medical / Casualty Risk"
             )
-            hasFire -> TriageResult(
-                category = "FIRE",
+            hasSecurity || fuzzyCategory == "SECURITY" -> TriageResult(
+                category = "SECURITY",
                 urgencyLevel = "CRITICAL",
-                badgeIcon = "🔥",
-                summary = "AI DETECTED: Fire / Smoke Hazard"
+                badgeIcon = "🚨",
+                summary = "AI DETECTED: Security Threat"
+            )
+            hasAccident || fuzzyCategory == "ACCIDENT" -> TriageResult(
+                category = "ACCIDENT",
+                urgencyLevel = "CRITICAL",
+                badgeIcon = "💥",
+                summary = "AI DETECTED: Accident / Collision"
             )
             hasDamage || fuzzyCategory == "DAMAGE" -> TriageResult(
                 category = "DAMAGE",
-                urgencyLevel = "CRITICAL",
+                urgencyLevel = "HIGH",
                 badgeIcon = "🏚️",
-                summary = "AI DETECTED: Structural Damage / Hazard"
+                summary = "AI DETECTED: Structural Damage"
             )
             hasTrapped -> TriageResult(
                 category = "TRAPPED",
                 urgencyLevel = "HIGH",
                 badgeIcon = "🧱",
-                summary = "AI DETECTED: Structural Trap / Entrapment"
-            )
-            text.startsWith("🆘") -> TriageResult(
-                category = "BROADCAST_SOS",
-                urgencyLevel = "HIGH",
-                badgeIcon = "🆘",
-                summary = "EMERGENCY BROADCAST"
+                summary = "AI DETECTED: Entrapment / Hazard"
             )
             else -> TriageResult(
                 category = "CHAT",
@@ -151,28 +208,17 @@ object EmergencyTriageEngine {
         }
     }
 
-    private fun matchesCategory(text: String, tokens: List<String>, keywords: Set<String>): Boolean {
-        // Direct phrase or substring containment
-        for (kw in keywords) {
-            if (text.contains(kw)) return true
-        }
-        // Sub-word stem match on tokens
-        for (token in tokens) {
-            if (token.length < 3) continue
-            for (kw in keywords) {
-                if (token.startsWith(kw) || kw.startsWith(token)) return true
-            }
-        }
-        return false
+    private fun containsWholePhrase(text: String, phrase: String): Boolean {
+        val pattern = "\\b" + Regex.escape(phrase) + "\\b"
+        return Regex(pattern, RegexOption.IGNORE_CASE).containsMatchIn(text)
     }
 
     private fun checkFuzzyAnchors(tokens: List<String>): String? {
         for (token in tokens) {
-            if (token.length < 4) continue
+            if (token.length < 6) continue
             for ((anchor, category) in FUZZY_ANCHORS) {
-                val maxDistance = if (anchor.length >= 7) 2 else 1
-                if (Math.abs(token.length - anchor.length) <= maxDistance) {
-                    if (levenshteinDistance(token, anchor) <= maxDistance) {
+                if (Math.abs(token.length - anchor.length) <= 1) {
+                    if (levenshteinDistance(token, anchor) <= 1) {
                         return category
                     }
                 }
@@ -191,9 +237,9 @@ object EmergencyTriageEngine {
             for (j in 1..n) {
                 val cost = if (s1[i - 1] == s2[j - 1]) 0 else 1
                 dp[i][j] = minOf(
-                    dp[i - 1][j] + 1,       // deletion
-                    dp[i][j - 1] + 1,       // insertion
-                    dp[i - 1][j - 1] + cost  // substitution
+                    dp[i - 1][j] + 1,
+                    dp[i][j - 1] + 1,
+                    dp[i - 1][j - 1] + cost
                 )
             }
         }

@@ -223,10 +223,11 @@ class MeshNetworkManager(
             try {
                 val messageId = explicitMessageId ?: UUID.randomUUID().toString()
                 val timestamp = System.currentTimeMillis()
-                val isBroadcast = text.startsWith("🆘") || recipientId.isBlank()
+                val isDirected = recipientId.isNotBlank() && !text.contains("EMERGENCY BROADCAST FROM")
+                val isBroadcast = !isDirected
 
-                val effectiveRecipientId = if (isBroadcast) "" else recipientId.trim()
-                val effectiveRecipientName = if (isBroadcast) "" else recipientName.trim()
+                val effectiveRecipientId = if (isDirected) recipientId.trim() else ""
+                val effectiveRecipientName = if (isDirected) recipientName.trim() else ""
 
                 val payloadToSend = if (effectiveRecipientId.isEmpty()) {
                     // group/broadcast chat - no single peer to encrypt for
@@ -315,10 +316,7 @@ class MeshNetworkManager(
                         }
                     }
 
-                    // Trigger anti-entropy database sync Catalog
-                    val ids = messageDao.getAllMessageIds()
-                    val idsCsv = ids.joinToString(",")
-                    sendToPeer("SYNC_CATALOG|$myDeviceId|$idsCsv", cameFromEndpoint)
+                    // Newly joined peer connects cleanly (no past chat flooding)
                     return@launch
                 }
 
@@ -461,30 +459,34 @@ class MeshNetworkManager(
                     val decryptedPayload = if (isEncrypted) cryptoEngine.decryptMessage(payload) else payload
                     val isDecryptedSuccessfully = isEncrypted && !decryptedPayload.startsWith("ENC:CTR:")
 
-                    // A message is a group broadcast if recipient is empty or starts with SOS
-                    val isGroupBroadcast = rawRecipientId.isEmpty() || rawRecipientId == "null" || decryptedPayload.startsWith("🆘")
-                    val effectiveRecipientId = if (isGroupBroadcast) "" else rawRecipientId
-                    val isE2EE = isEncrypted && !isGroupBroadcast && effectiveRecipientId.isNotEmpty()
-                    val isDirectedToMe = !isGroupBroadcast && ((effectiveRecipientId == myDeviceId) || (isDecryptedSuccessfully && effectiveRecipientId.isNotEmpty()))
+                    // A message is a group broadcast ONLY if recipient is empty/null or explicit global emergency broadcast
+                    val isDirected = rawRecipientId.isNotEmpty() && rawRecipientId != "null" && !decryptedPayload.contains("EMERGENCY BROADCAST FROM")
+                    val isGroupBroadcast = !isDirected
+                    val effectiveRecipientId = if (isDirected) rawRecipientId else ""
+                    val isE2EE = isEncrypted && isDirected && effectiveRecipientId.isNotEmpty()
+                    val isDirectedToMe = isDirected && ((effectiveRecipientId == myDeviceId) || (effectiveRecipientId == getMyPhoneOrId()) || (isDecryptedSuccessfully && effectiveRecipientId.isNotEmpty()))
                     val isForMe = isGroupBroadcast || isDirectedToMe
 
                     val payloadToStore = if (isDirectedToMe) decryptedPayload else payload
 
-                    val message = Message(
-                        messageId = msgId,
-                        senderId = senderId,
-                        senderName = senderName,
-                        originTimestamp = timestamp,
-                        payload = payloadToStore,
-                        hopCount = maxOf(0, 3 - ttl),
-                        ttl = ttl,
-                        isMine = (senderId == myDeviceId),
-                        isBroadcast = isGroupBroadcast || decryptedPayload.startsWith("🆘"),
-                        deliveryStatus = if (senderId == myDeviceId) "SENT" else if (isForMe) "DELIVERED" else "RELAYED",
-                        recipientId = effectiveRecipientId,
-                        recipientName = if (isGroupBroadcast) "" else rawRecipientName
-                    )
-                    messageDao.insert(message)
+                    val isPttTransient = decryptedPayload.startsWith("📞") || decryptedPayload.startsWith("🎤 PTT_DIRECT_VOICE:") || decryptedPayload.startsWith("🎤 STREAM_") || decryptedPayload.startsWith("🎤 PTT_STREAM")
+                    if (!isPttTransient) {
+                        val message = Message(
+                            messageId = msgId,
+                            senderId = senderId,
+                            senderName = senderName,
+                            originTimestamp = timestamp,
+                            payload = payloadToStore,
+                            hopCount = maxOf(0, 3 - ttl),
+                            ttl = ttl,
+                            isMine = (senderId == myDeviceId),
+                            isBroadcast = isGroupBroadcast,
+                            deliveryStatus = if (senderId == myDeviceId) "SENT" else if (isForMe) "DELIVERED" else "RELAYED",
+                            recipientId = effectiveRecipientId,
+                            recipientName = if (isGroupBroadcast) "" else rawRecipientName
+                        )
+                        messageDao.insert(message)
+                    }
 
                     // Relay message to other nodes
                     if (ttl > 1) {
@@ -534,14 +536,35 @@ class MeshNetworkManager(
                     val decryptedPayload = if (isEncrypted) cryptoEngine.decryptMessage(encryptedPayload) else encryptedPayload
                     val isDecryptedSuccessfully = isEncrypted && !decryptedPayload.startsWith("ENC:CTR:")
 
-                    // A message is a group broadcast if recipient is empty or starts with SOS
-                    val isGroupBroadcast = rawRecipientId.isEmpty() || rawRecipientId == "null" || decryptedPayload.startsWith("🆘")
-                    val effectiveRecipientId = if (isGroupBroadcast) "" else rawRecipientId
-                    val isE2EE = isEncrypted && !isGroupBroadcast && effectiveRecipientId.isNotEmpty()
-                    val isDirectedToMe = !isGroupBroadcast && ((effectiveRecipientId == myDeviceId) || (isDecryptedSuccessfully && effectiveRecipientId.isNotEmpty()))
+                    // A message is a group broadcast ONLY if recipient is empty/null or explicit global emergency broadcast
+                    val isDirected = rawRecipientId.isNotEmpty() && rawRecipientId != "null" && !decryptedPayload.contains("EMERGENCY BROADCAST FROM")
+                    val isGroupBroadcast = !isDirected
+                    val effectiveRecipientId = if (isDirected) rawRecipientId else ""
+                    val isE2EE = isEncrypted && isDirected && effectiveRecipientId.isNotEmpty()
+                    val isDirectedToMe = isDirected && ((effectiveRecipientId == myDeviceId) || (effectiveRecipientId == getMyPhoneOrId()) || (isDecryptedSuccessfully && effectiveRecipientId.isNotEmpty()))
                     val isForMe = isGroupBroadcast || isDirectedToMe
 
-                    val payloadToStore = if (isDirectedToMe) decryptedPayload else encryptedPayload
+                    var payloadToStore = if (isDirectedToMe) decryptedPayload else encryptedPayload
+
+                    // Safe Voice Note Storage: Never store massive base64 in SQLite CursorWindow!
+                    if (payloadToStore.startsWith("🎤 VOICE:")) {
+                        val vParts = payloadToStore.split(":", limit = 3)
+                        if (vParts.size >= 3) {
+                            val durationSec = vParts[1]
+                            val audioBase64 = vParts[2]
+                            try {
+                                if (!audioBase64.startsWith("/")) {
+                                    val audioDir = java.io.File(context.filesDir, "audio_notes").apply { mkdirs() }
+                                    val f = java.io.File(audioDir, "rx_${mId.take(8)}.amr")
+                                    if (!f.exists() || f.length() == 0L) {
+                                        val b = Base64.decode(audioBase64, Base64.NO_WRAP)
+                                        java.io.FileOutputStream(f).use { it.write(b) }
+                                    }
+                                    payloadToStore = "🎤 VOICE:$durationSec:${f.absolutePath}"
+                                }
+                            } catch (_: Exception) {}
+                        }
+                    }
 
                     val envelope = MessageEnvelope(
                         messageId = mId,
@@ -554,25 +577,28 @@ class MeshNetworkManager(
                         isE2EE = isE2EE
                     )
 
-                    // Store in database
-                    val message = Message(
-                        messageId = mId,
-                        senderId = senderId,
-                        senderName = senderName,
-                        originTimestamp = timestamp,
-                        payload = payloadToStore,
-                        hopCount = maxOf(0, 3 - ttl),
-                        ttl = ttl,
-                        isMine = (senderId == myDeviceId),
-                        isBroadcast = isGroupBroadcast || decryptedPayload.startsWith("🆘"),
-                        deliveryStatus = if (senderId == myDeviceId) "SENT" else if (isForMe) "DELIVERED" else "RELAYED",
-                        recipientId = effectiveRecipientId,
-                        recipientName = if (isGroupBroadcast) "" else rawRecipientName
-                    )
-                    messageDao.insert(message)
+                    // Store in database (skip transient PTT signaling & live audio stream packets)
+                    val isPttTransient = decryptedPayload.startsWith("📞") || decryptedPayload.startsWith("🎤 PTT_DIRECT_VOICE:") || decryptedPayload.startsWith("🎤 STREAM_") || decryptedPayload.startsWith("🎤 PTT_STREAM")
+                    if (!isPttTransient) {
+                        val message = Message(
+                            messageId = mId,
+                            senderId = senderId,
+                            senderName = senderName,
+                            originTimestamp = timestamp,
+                            payload = payloadToStore,
+                            hopCount = maxOf(0, 3 - ttl),
+                            ttl = ttl,
+                            isMine = (senderId == myDeviceId),
+                            isBroadcast = isGroupBroadcast,
+                            deliveryStatus = if (senderId == myDeviceId) "SENT" else if (isForMe) "DELIVERED" else "RELAYED",
+                            recipientId = effectiveRecipientId,
+                            recipientName = if (isGroupBroadcast) "" else rawRecipientName
+                        )
+                        messageDao.insert(message)
+                    }
 
-                    // Forward packet to peers
-                    if (ttl > 1) {
+                    // Forward packet to peers (Do NOT re-relay transient real-time audio streams to prevent echo loops!)
+                    if (ttl > 1 && !isPttTransient) {
                         val nextTtl = ttl - 1
                         val safeRelayPayload = encryptedPayload.replace("|", "¦")
                         val relayedRawString = "$mId|$senderId|$senderName|$safeRelayPayload|$timestamp|$nextTtl|$effectiveRecipientId|$rawRecipientName"
@@ -770,10 +796,10 @@ class MeshNetworkManager(
 
             // 3. Collision-free deterministic tie-breaker:
             // Node with higher deviceId initiates immediately.
-            // Node with lower deviceId waits 4.5s to accept incoming request first.
+            // Node with lower deviceId waits 400ms to allow simultaneous requests to resolve smoothly.
             if (peerDeviceId.isNotEmpty() && myDeviceId < peerDeviceId) {
                 meshScope.launch {
-                    kotlinx.coroutines.delay(4500)
+                    kotlinx.coroutines.delay(400)
                     if (!connectedPeers.contains(endpointId) && !pendingConnectingEndpoints.contains(endpointId)) {
                         requestConnectionSafe(endpointId)
                     }

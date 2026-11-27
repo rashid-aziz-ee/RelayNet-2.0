@@ -56,14 +56,16 @@ class MainActivity : ComponentActivity() {
             // Bind ViewModel hooks to Service MeshManager
             meshService?.meshManager?.let { meshManager ->
                 viewModel.sendLambdaWithId = { text, msgId ->
-                    val isBroadcast = text.startsWith("🆘") || viewModel.selectedRecipientId.value.isEmpty()
+                    val isGlobalSos = text.contains("EMERGENCY BROADCAST")
+                    val isBroadcast = isGlobalSos || viewModel.selectedRecipientId.value.isEmpty()
                     val recipientId = if (isBroadcast) "" else viewModel.selectedRecipientId.value
                     val recipientName = if (isBroadcast) "" else viewModel.selectedRecipientName.value
                     meshManager.broadcastNewMessage(text, myName, recipientId, recipientName, msgId)
                 }
 
                 viewModel.sendLambda = { text ->
-                    val isBroadcast = text.startsWith("🆘") || viewModel.selectedRecipientId.value.isEmpty()
+                    val isGlobalSos = text.contains("EMERGENCY BROADCAST")
+                    val isBroadcast = isGlobalSos || viewModel.selectedRecipientId.value.isEmpty()
                     val recipientId = if (isBroadcast) "" else viewModel.selectedRecipientId.value
                     val recipientName = if (isBroadcast) "" else viewModel.selectedRecipientName.value
                     meshManager.broadcastNewMessage(text, myName, recipientId, recipientName)

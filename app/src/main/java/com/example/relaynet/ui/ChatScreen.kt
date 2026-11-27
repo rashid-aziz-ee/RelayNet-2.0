@@ -59,7 +59,10 @@ fun ChatScreen(viewModel: RelayViewModel) {
     val selectedRecipientId by viewModel.selectedRecipientId.collectAsState()
     val selectedRecipientName by viewModel.selectedRecipientName.collectAsState()
     val unreadPrivateSenders by viewModel.unreadPrivateSenders.collectAsState()
+    val isGpsEnabled by viewModel.isGpsEnabled.collectAsState()
+    val incomingPttCallFrom by viewModel.incomingPttCallFrom.collectAsState()
 
+    var currentTab by remember { mutableStateOf(RelayTab.MESSAGES) }
     var inputText by remember { mutableStateOf("") }
     val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
@@ -67,7 +70,7 @@ fun ChatScreen(viewModel: RelayViewModel) {
 
     var showPhoneDialog by remember { mutableStateOf(false) }
     var showShareDialog by remember { mutableStateOf(false) }
-    var showBenchmarkDialog by remember { mutableStateOf(false) }
+    var showClearChatDialog by remember { mutableStateOf(false) }
 
     // Walkie-Talkie Voice State
     var isRecordingAudio by remember { mutableStateOf(false) }
@@ -101,7 +104,9 @@ fun ChatScreen(viewModel: RelayViewModel) {
     var currentPhone by remember { mutableStateOf(userPrefs.getString("user_phone", "") ?: "") }
     var phoneInput by remember { mutableStateOf(currentPhone) }
 
-    // Filter messages to show ONLY ours, broadcasts, or directed to us
+    // WhatsApp-Style Thread Separation:
+    // When selectedRecipientId is empty -> SHOW ONLY PUBLIC GROUP CHAT
+    // When selectedRecipientId is set -> SHOW ONLY 1-ON-1 CHAT WITH THAT SPECIFIC PEER
     val visibleMessages = remember(messages, selectedRecipientId, selectedRecipientName) {
         messages.filter { message ->
             // Never show intermediate encrypted ciphertext blobs on screen
@@ -109,34 +114,37 @@ fun ChatScreen(viewModel: RelayViewModel) {
                 return@filter false
             }
 
+            // Do NOT clutter chat feed with internal Walkie-Talkie call signaling or direct live audio
+            if (message.payload.startsWith("📞 PTT_CALL_") || message.payload.startsWith("🎤 PTT_DIRECT_VOICE:")) {
+                return@filter false
+            }
+
+            val isGlobalSos = message.payload.contains("EMERGENCY BROADCAST")
+
             if (selectedRecipientId.isEmpty()) {
-                // Open mesh feed:
-                // Show broadcasts, open chat messages, sent by me, or messages received by me
-                message.isBroadcast ||
-                message.recipientId.isEmpty() ||
-                message.isMine ||
-                message.recipientId == viewModel.myDeviceId
+                // PUBLIC GROUP CHAT:
+                // Only show messages with empty recipient (broadcast/group) or emergency SOS broadcasts
+                message.recipientId.isEmpty() || isGlobalSos
             } else {
-                // 1-on-1 private E2EE chat with selected peer:
-                // 1. Always show emergency SOS broadcasts
-                // 2. Messages sent by me to this recipient (by ID or clean name)
-                // 3. Messages received by me from this sender (by ID or clean name)
+                // 1-ON-1 PRIVATE CHAT with selected peer:
+                // Strictly messages exchanged between me and this specific peer (NEVER general group messages!)
                 val cleanSelectedName = selectedRecipientName.substringBefore(" (via").trim()
-                message.isBroadcast ||
-                (message.isMine && (
-                    message.recipientId == selectedRecipientId ||
-                    (cleanSelectedName.isNotEmpty() && (
-                        message.recipientName.equals(cleanSelectedName, ignoreCase = true) ||
-                        message.recipientName.equals(selectedRecipientName, ignoreCase = true)
+                !isGlobalSos && message.recipientId.isNotEmpty() && (
+                    (message.isMine && (
+                        message.recipientId == selectedRecipientId ||
+                        (cleanSelectedName.isNotEmpty() && (
+                            message.recipientName.equals(cleanSelectedName, ignoreCase = true) ||
+                            message.recipientName.equals(selectedRecipientName, ignoreCase = true)
+                        ))
+                    )) ||
+                    (!message.isMine && (
+                        message.senderId == selectedRecipientId ||
+                        (cleanSelectedName.isNotEmpty() && (
+                            message.senderName.equals(cleanSelectedName, ignoreCase = true) ||
+                            message.senderName.equals(selectedRecipientName, ignoreCase = true)
+                        ))
                     ))
-                )) ||
-                (!message.isMine && (
-                    message.senderId == selectedRecipientId ||
-                    (cleanSelectedName.isNotEmpty() && (
-                        message.senderName.equals(cleanSelectedName, ignoreCase = true) ||
-                        message.senderName.equals(selectedRecipientName, ignoreCase = true)
-                    ))
-                ))
+                )
             }
         }
     }
@@ -176,7 +184,13 @@ fun ChatScreen(viewModel: RelayViewModel) {
                     Column {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Text(
-                                text = "RelayNet",
+                                text = when (currentTab) {
+                                    RelayTab.MESSAGES -> "RelayNet"
+                                    RelayTab.PTT -> "Walkie-Talkie"
+                                    RelayTab.EMERGENCY -> "Emergency Hub"
+                                    RelayTab.NETWORK -> "Mesh Radar"
+                                    RelayTab.SETTINGS -> "Settings"
+                                },
                                 style = MaterialTheme.typography.titleMedium.copy(
                                     fontWeight = FontWeight.Black,
                                     letterSpacing = 0.5.sp
@@ -186,7 +200,13 @@ fun ChatScreen(viewModel: RelayViewModel) {
                             )
                             Spacer(modifier = Modifier.width(4.dp))
                             Text(
-                                text = "//MESH",
+                                text = when (currentTab) {
+                                    RelayTab.MESSAGES -> "//MESH"
+                                    RelayTab.PTT -> "//VOICE"
+                                    RelayTab.EMERGENCY -> "//SOS"
+                                    RelayTab.NETWORK -> "//NODES"
+                                    RelayTab.SETTINGS -> "//CONFIG"
+                                },
                                 style = MaterialTheme.typography.labelSmall.copy(
                                     color = MaterialTheme.colorScheme.primary,
                                     fontWeight = FontWeight.Bold
@@ -195,7 +215,7 @@ fun ChatScreen(viewModel: RelayViewModel) {
                             )
                         }
                         Text(
-                            text = if (peers.isNotEmpty()) "LINK ACTIVE" else "SCANNING...",
+                            text = if (peers.isNotEmpty()) "${peers.size} NODES LINKED" else "SCANNING FOR RF NODES...",
                             style = MaterialTheme.typography.labelSmall.copy(
                                 fontSize = 9.sp,
                                 color = if (peers.isNotEmpty()) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f)
@@ -205,59 +225,51 @@ fun ChatScreen(viewModel: RelayViewModel) {
                     }
                 },
                 actions = {
-                    // Identity / Phone Setup button
-                    IconButton(
-                        onClick = { showPhoneDialog = true },
-                        modifier = Modifier.size(36.dp)
+                    // Tactical Stealth / GPS Toggle Button
+                    Surface(
+                        onClick = {
+                            viewModel.toggleGps()
+                            val msg = if (!isGpsEnabled) "🛰️ RESCUE MODE: GPS Coordinates enabled for SOS" else "🛡️ STEALTH MODE: GPS Disabled. Anti-tracking active."
+                            android.widget.Toast.makeText(context, msg, android.widget.Toast.LENGTH_SHORT).show()
+                        },
+                        shape = RoundedCornerShape(8.dp),
+                        color = if (isGpsEnabled) Color(0xFF332005) else Color(0xFF0D2818),
+                        border = BorderStroke(1.dp, if (isGpsEnabled) Color(0xFFFFB74D) else Color(0xFF00E676)),
+                        modifier = Modifier
+                            .padding(end = 4.dp)
+                            .testTag("gps_stealth_toggle")
                     ) {
-                        Icon(
-                            imageVector = Icons.Default.AccountCircle,
-                            contentDescription = "My Emergency Phone ID",
-                            tint = if (currentPhone.isNotEmpty()) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(20.dp)
-                        )
-                    }
-
-                    // Share App Offline (Sideload APK / ZIP)
-                    IconButton(
-                        onClick = { showShareDialog = true },
-                        modifier = Modifier.size(36.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Share,
-                            contentDescription = "Share App Offline",
-                            tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(20.dp)
-                        )
-                    }
-
-                    // NEW: Automated MANET Benchmark & Telemetry Runner
-                    IconButton(
-                        onClick = { showBenchmarkDialog = true },
-                        modifier = Modifier.size(36.dp)
-                    ) {
-                        Text(
-                            text = "📊",
-                            fontSize = 16.sp
-                        )
-                    }
-
-                    // Clear Chat button - only shown when there's actually something to clear
-                    if (messages.isNotEmpty()) {
-                        IconButton(
-                            onClick = { viewModel.clearAllMessages() },
-                            modifier = Modifier
-                                .size(36.dp)
-                                .testTag("clear_chat_button")
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp)
                         ) {
-                            Icon(
-                                imageVector = Icons.Default.Delete,
-                                contentDescription = "Clear Chat",
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.size(20.dp)
+                            Text(
+                                text = if (isGpsEnabled) "🛰️ GPS ON" else "🛡️ STEALTH",
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 10.sp,
+                                    color = if (isGpsEnabled) Color(0xFFFFB74D) else Color(0xFF00E676)
+                                ),
+                                maxLines = 1,
+                                softWrap = false
                             )
                         }
                     }
+
+                    // Clear Chat Button (Triggers dialog to clear current thread or all chats)
+                    IconButton(
+                        onClick = { showClearChatDialog = true },
+                        modifier = Modifier.size(36.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Delete,
+                            contentDescription = "Clear Chat",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.width(2.dp))
 
                     // Manual Mesh Refresh button
                     var isRefreshing by remember { mutableStateOf(false) }
@@ -270,7 +282,7 @@ fun ChatScreen(viewModel: RelayViewModel) {
                         onClick = {
                             isRefreshing = true
                             viewModel.refreshMesh()
-                            android.widget.Toast.makeText(context, "Scanning & refreshing mesh connections...", android.widget.Toast.LENGTH_SHORT).show()
+                            android.widget.Toast.makeText(context, "Scanning mesh nodes...", android.widget.Toast.LENGTH_SHORT).show()
                             coroutineScope.launch {
                                 kotlinx.coroutines.delay(800)
                                 isRefreshing = false
@@ -290,20 +302,20 @@ fun ChatScreen(viewModel: RelayViewModel) {
 
                     Spacer(modifier = Modifier.width(4.dp))
 
-                    // Connected peers count badge (tap to refresh)
+                    // Connected peers count badge (Protected single-line layout, prevents "1 \n PEE \n R" bug)
                     Surface(
                         color = MaterialTheme.colorScheme.surfaceVariant,
-                        shape = RoundedCornerShape(24.dp),
+                        shape = RoundedCornerShape(20.dp),
                         border = BorderStroke(
                             1.dp,
-                            if (peers.isNotEmpty()) MaterialTheme.colorScheme.primary.copy(alpha = 0.4f) else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.2f)
+                            if (peers.isNotEmpty()) MaterialTheme.colorScheme.primary.copy(alpha = 0.5f) else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.2f)
                         ),
                         modifier = Modifier
                             .padding(end = 8.dp)
                             .clickable {
                                 isRefreshing = true
                                 viewModel.refreshMesh()
-                                android.widget.Toast.makeText(context, "Scanning & refreshing mesh connections...", android.widget.Toast.LENGTH_SHORT).show()
+                                android.widget.Toast.makeText(context, "Scanning mesh nodes...", android.widget.Toast.LENGTH_SHORT).show()
                                 coroutineScope.launch {
                                     kotlinx.coroutines.delay(800)
                                     isRefreshing = false
@@ -312,38 +324,26 @@ fun ChatScreen(viewModel: RelayViewModel) {
                     ) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp)
                         ) {
-                            // Pulsing Dot
-                            Box(contentAlignment = Alignment.Center, modifier = Modifier.size(16.dp)) {
-                                if (peers.isNotEmpty()) {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(8.dp)
-                                            .graphicsLayer(
-                                                scaleX = pulseScale,
-                                                scaleY = pulseScale,
-                                                alpha = pulseAlpha
-                                            )
-                                            .background(MaterialTheme.colorScheme.primary, shape = CircleShape)
+                            Box(
+                                modifier = Modifier
+                                    .size(7.dp)
+                                    .background(
+                                        color = if (peers.isNotEmpty()) Color(0xFF00E676) else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f),
+                                        shape = CircleShape
                                     )
-                                }
-                                Box(
-                                    modifier = Modifier
-                                        .size(8.dp)
-                                        .background(
-                                            color = if (peers.isNotEmpty()) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f),
-                                            shape = CircleShape
-                                        )
-                                )
-                            }
-                            Spacer(modifier = Modifier.width(6.dp))
+                            )
+                            Spacer(modifier = Modifier.width(5.dp))
                             Text(
                                 text = "${peers.size} ${if (peers.size == 1) "PEER" else "PEERS"}",
-                                style = MaterialTheme.typography.labelMedium.copy(
+                                style = MaterialTheme.typography.labelSmall.copy(
                                     fontWeight = FontWeight.Bold,
+                                    fontSize = 10.sp,
                                     color = if (peers.isNotEmpty()) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant
-                                )
+                                ),
+                                maxLines = 1,
+                                softWrap = false
                             )
                         }
                     }
@@ -370,10 +370,11 @@ fun ChatScreen(viewModel: RelayViewModel) {
                         .fillMaxWidth()
                         .navigationBarsPadding()
                         .imePadding()
-                        .padding(12.dp)
                 ) {
-                    // Directed recipient alert banner
-                    if (selectedRecipientId.isNotEmpty()) {
+                    if (currentTab == RelayTab.MESSAGES) {
+                        Column(modifier = Modifier.padding(12.dp)) {
+                            // Directed recipient alert banner
+                            if (selectedRecipientId.isNotEmpty()) {
                         Surface(
                             color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.15f),
                             border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.5f)),
@@ -451,11 +452,12 @@ fun ChatScreen(viewModel: RelayViewModel) {
                         verticalAlignment = Alignment.CenterVertically,
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        // Red SOS button for Emergency Broadcast (compact sleek style)
-                        if (!isRecordingAudio) {
+                        // Red SOS button for Emergency Broadcast (ONLY in Public Group Chat!)
+                        if (!isRecordingAudio && selectedRecipientId.isEmpty()) {
                             Button(
                                 onClick = {
-                                    viewModel.onSendMessage("🆘 SOS — EMERGENCY BROADCAST FROM ${viewModel.myName}!")
+                                    val coords = viewModel.getBestCoordinates(context)
+                                    viewModel.sendEmergencySos(coords)
                                 },
                                 colors = ButtonDefaults.buttonColors(
                                     containerColor = MaterialTheme.colorScheme.tertiary,
@@ -561,7 +563,11 @@ fun ChatScreen(viewModel: RelayViewModel) {
                                     isRecordingAudio = false
                                     recordingDurationSec = 0
                                     if (result != null) {
-                                        viewModel.sendVoiceNote(result.durationSeconds, result.base64Data)
+                                        viewModel.sendVoiceNote(
+                                            durationSeconds = result.durationSeconds,
+                                            base64Audio = result.base64Data,
+                                            localFilePath = result.localFile.absolutePath
+                                        )
                                     } else {
                                         android.widget.Toast.makeText(context, "Recording too short", android.widget.Toast.LENGTH_SHORT).show()
                                     }
@@ -671,7 +677,49 @@ fun ChatScreen(viewModel: RelayViewModel) {
                     }
                 }
             }
+
+            // 5-Tab Material 3 Tactical Navigation Bar (Always Visible Across All Screens)
+            NavigationBar(
+                containerColor = MaterialTheme.colorScheme.surface,
+                tonalElevation = 2.dp,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(58.dp)
+            ) {
+                RelayTab.values().forEach { tab ->
+                    val isSelected = currentTab == tab
+                    NavigationBarItem(
+                        selected = isSelected,
+                        onClick = { currentTab = tab },
+                        icon = {
+                            Text(
+                                text = tab.icon,
+                                fontSize = if (isSelected) 18.sp else 16.sp
+                            )
+                        },
+                        label = {
+                            Text(
+                                text = tab.label,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Clip,
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    fontSize = 9.sp,
+                                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
+                                    color = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            )
+                        },
+                        colors = NavigationBarItemDefaults.colors(
+                            selectedIconColor = MaterialTheme.colorScheme.primary,
+                            indicatorColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.4f)
+                        )
+                    )
+                }
+            }
         }
+    }
+}
     ) { innerPadding ->
         Column(
             modifier = Modifier
@@ -679,88 +727,255 @@ fun ChatScreen(viewModel: RelayViewModel) {
                 .padding(innerPadding)
                 .background(MaterialTheme.colorScheme.background)
         ) {
-            // Live Peers indicator horizontal row
-            if (peers.isNotEmpty()) {
-                PeersRow(
-                    peers = peers,
-                    selectedRecipientId = selectedRecipientId,
-                    unreadPrivateSenders = unreadPrivateSenders,
-                    onGroupClick = { viewModel.clearRecipient() },
-                    onPeerClick = { id, name ->
-                        if (selectedRecipientId == id) {
-                            viewModel.clearRecipient()
-                        } else {
-                            viewModel.selectRecipient(id, name)
-                        }
-                    }
-                )
-                HorizontalDivider(color = MaterialTheme.colorScheme.surfaceVariant)
-            }
-
-            // Message list or empty state
-            if (visibleMessages.isEmpty()) {
-                Box(
+            // Live Incoming Walkie-Talkie Intercom Banner (Instant 1-on-1 Voice Call Alert)
+            incomingPttCallFrom?.let { caller ->
+                Surface(
+                    color = Color(0xFF0F381E),
+                    border = BorderStroke(1.5.dp, Color(0xFF00E676)),
+                    shape = RoundedCornerShape(8.dp),
                     modifier = Modifier
-                        .weight(1f)
                         .fillMaxWidth()
-                        .padding(24.dp),
-                    contentAlignment = Alignment.Center
+                        .padding(horizontal = 12.dp, vertical = 6.dp)
                 ) {
-                    Column(
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.Center
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        modifier = Modifier.padding(10.dp)
                     ) {
-                        Surface(
-                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
-                            shape = CircleShape,
-                            modifier = Modifier.size(72.dp)
-                        ) {
-                            Box(contentAlignment = Alignment.Center) {
+                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                            Text(text = "📻", fontSize = 20.sp)
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Column {
                                 Text(
-                                    text = "📡",
-                                    fontSize = 32.sp
+                                    text = "INCOMING WALKIE-TALKIE CALL",
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontWeight = FontWeight.Black,
+                                        color = Color(0xFF00E676),
+                                        fontSize = 11.sp
+                                    )
+                                )
+                                Text(
+                                    text = "${caller.second} wants to connect on PTT Voice",
+                                    style = MaterialTheme.typography.bodySmall.copy(
+                                        color = Color.White,
+                                        fontSize = 10.sp
+                                    ),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                             }
                         }
-                        Spacer(modifier = Modifier.height(16.dp))
-                        Text(
-                            text = "No messages yet",
-                            modifier = Modifier.testTag("empty_state"),
-                            style = MaterialTheme.typography.titleMedium.copy(
-                                fontWeight = FontWeight.Bold,
-                                color = MaterialTheme.colorScheme.onSurface
-                            )
-                        )
-                        Spacer(modifier = Modifier.height(6.dp))
-                        Text(
-                            text = "Your device is scanning for nearby nodes. Send an SOS or type a message to cache it for mesh relay.",
-                            style = MaterialTheme.typography.bodyMedium.copy(
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                lineHeight = 20.sp
-                            ),
-                            textAlign = androidx.compose.ui.text.style.TextAlign.Center,
-                            modifier = Modifier.padding(horizontal = 16.dp)
-                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Button(
+                                onClick = {
+                                    viewModel.acceptPttCall(caller.first, caller.second)
+                                    currentTab = RelayTab.PTT
+                                },
+                                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF00C853)),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                shape = RoundedCornerShape(6.dp)
+                            ) {
+                                Text("ACCEPT", fontSize = 10.sp, fontWeight = FontWeight.Bold, color = Color.Black)
+                            }
+                            OutlinedButton(
+                                onClick = { viewModel.declinePttCall() },
+                                colors = ButtonDefaults.outlinedButtonColors(contentColor = Color(0xFFFF5252)),
+                                border = BorderStroke(1.dp, Color(0xFFFF5252)),
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                                shape = RoundedCornerShape(6.dp)
+                            ) {
+                                Text("DECLINE", fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                            }
+                        }
                     }
                 }
-            } else {
-                LazyColumn(
-                    state = listState,
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxWidth()
-                        .padding(horizontal = 12.dp)
-                        .testTag("message_list"),
-                    contentPadding = PaddingValues(vertical = 12.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    items(visibleMessages, key = { it.messageId }) { message ->
-                        MessageBubble(
-                            message = message,
-                            myDeviceId = viewModel.myDeviceId,
-                            // NEW: long-press a bubble to delete just that message
-                            onLongPress = { viewModel.deleteMessage(message.messageId) }
-                        )
+            }
+
+            Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                when (currentTab) {
+                    RelayTab.MESSAGES -> {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(MaterialTheme.colorScheme.background)
+                        ) {
+                            // Live Peers indicator horizontal row
+                            if (peers.isNotEmpty()) {
+                                PeersRow(
+                                    peers = peers,
+                                    selectedRecipientId = selectedRecipientId,
+                                    unreadPrivateSenders = unreadPrivateSenders,
+                                    onGroupClick = { viewModel.clearRecipient() },
+                                    onPeerClick = { id, name ->
+                                        if (selectedRecipientId == id) {
+                                            viewModel.clearRecipient()
+                                        } else {
+                                            viewModel.selectRecipient(id, name)
+                                        }
+                                    }
+                                )
+                                HorizontalDivider(color = MaterialTheme.colorScheme.surfaceVariant)
+                            }
+
+                            // Message list or empty state
+                            if (visibleMessages.isEmpty()) {
+                                Box(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .fillMaxWidth()
+                                        .padding(24.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Column(
+                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                        verticalArrangement = Arrangement.Center
+                                    ) {
+                                        Surface(
+                                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                                            shape = CircleShape,
+                                            modifier = Modifier.size(72.dp)
+                                        ) {
+                                            Box(contentAlignment = Alignment.Center) {
+                                                Text(
+                                                    text = if (selectedRecipientId.isNotEmpty()) "🔒" else "📡",
+                                                    fontSize = 32.sp
+                                                )
+                                            }
+                                        }
+                                        Spacer(modifier = Modifier.height(16.dp))
+                                        Text(
+                                            text = if (selectedRecipientId.isNotEmpty()) "Private Chat: ${selectedRecipientName.ifEmpty { "Selected Peer" }}" else "No messages yet",
+                                            modifier = Modifier.testTag("empty_state"),
+                                            style = MaterialTheme.typography.titleMedium.copy(
+                                                fontWeight = FontWeight.Bold,
+                                                color = MaterialTheme.colorScheme.onSurface
+                                            )
+                                        )
+                                        Spacer(modifier = Modifier.height(6.dp))
+                                        Text(
+                                            text = if (selectedRecipientId.isNotEmpty()) "Direct 1-on-1 end-to-end encrypted thread. Messages exchanged here are strictly private between you and this device."
+                                            else "Your device is scanning for nearby nodes. Send an SOS or type a message to cache it for mesh relay.",
+                                            style = MaterialTheme.typography.bodyMedium.copy(
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                lineHeight = 20.sp
+                                            ),
+                                            textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                                            modifier = Modifier.padding(horizontal = 16.dp)
+                                        )
+                                    }
+                                }
+                            } else {
+                                LazyColumn(
+                                    state = listState,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 12.dp)
+                                        .testTag("message_list"),
+                                    contentPadding = PaddingValues(vertical = 12.dp),
+                                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    items(visibleMessages, key = { it.messageId }) { message ->
+                                        MessageBubble(
+                                            message = message,
+                                            myDeviceId = viewModel.myDeviceId,
+                                            // NEW: long-press a bubble to delete just that message
+                                            onLongPress = { viewModel.deleteMessage(message.messageId) }
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    RelayTab.PTT -> {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(MaterialTheme.colorScheme.background)
+                        ) {
+                            PttVoiceTab(
+                                viewModel = viewModel,
+                                peers = peers,
+                                context = context,
+                                isRecording = isRecordingAudio,
+                                durationSec = recordingDurationSec,
+                                onStartRecord = {
+                                    if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+                                        val started = AudioHelper.startRecording(context)
+                                        if (started) {
+                                            isRecordingAudio = true
+                                            recordingDurationSec = 0
+                                        }
+                                    } else {
+                                        audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                    }
+                                },
+                                onStopRecord = {
+                                    val result = AudioHelper.stopRecording()
+                                    isRecordingAudio = false
+                                    recordingDurationSec = 0
+                                    if (result != null) {
+                                        if (viewModel.isPttCallActive.value && viewModel.pttTargetId.value.isNotEmpty()) {
+                                            viewModel.sendPttLiveVoice(result.durationSeconds, result.base64Data)
+                                        } else {
+                                            viewModel.sendVoiceNote(result.durationSeconds, result.base64Data)
+                                        }
+                                    } else {
+                                        android.widget.Toast.makeText(context, "Recording too short", android.widget.Toast.LENGTH_SHORT).show()
+                                    }
+                                },
+                                onCancelRecord = {
+                                    AudioHelper.cancelRecording()
+                                    isRecordingAudio = false
+                                    recordingDurationSec = 0
+                                }
+                            )
+                        }
+                    }
+                    RelayTab.EMERGENCY -> {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(MaterialTheme.colorScheme.background)
+                        ) {
+                            EmergencyConsoleTab(
+                                viewModel = viewModel,
+                                context = context,
+                                isGpsEnabled = isGpsEnabled,
+                                messages = messages
+                            )
+                        }
+                    }
+                    RelayTab.NETWORK -> {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(MaterialTheme.colorScheme.background)
+                        ) {
+                            NetworkRadarTab(
+                                viewModel = viewModel,
+                                peers = peers
+                            )
+                        }
+                    }
+                    RelayTab.SETTINGS -> {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(MaterialTheme.colorScheme.background)
+                        ) {
+                            DeviceSettingsTab(
+                                viewModel = viewModel,
+                                context = context,
+                                currentPhone = currentPhone,
+                                onEditPhone = { showPhoneDialog = true },
+                                onShareApp = { showShareDialog = true },
+                                onClearChat = {
+                                    viewModel.clearAllMessages()
+                                    android.widget.Toast.makeText(context, "Local chat database cleared", android.widget.Toast.LENGTH_SHORT).show()
+                                }
+                            )
+                        }
                     }
                 }
             }
@@ -973,10 +1188,48 @@ fun ChatScreen(viewModel: RelayViewModel) {
             )
         }
 
-        if (showBenchmarkDialog) {
-            BenchmarkDialog(
-                viewModel = viewModel,
-                onDismiss = { showBenchmarkDialog = false }
+        if (showClearChatDialog) {
+            val isPrivateThread = selectedRecipientId.isNotEmpty()
+            AlertDialog(
+                onDismissRequest = { showClearChatDialog = false },
+                title = {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(text = "🗑️", fontSize = 18.sp)
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = if (isPrivateThread) "Clear Conversation" else "Clear Chat History",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                },
+                text = {
+                    Text(
+                        text = if (isPrivateThread) {
+                            "Delete messages exchanged with $selectedRecipientName?"
+                        } else {
+                            "Delete all public group chat messages?"
+                        },
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                },
+                confirmButton = {
+                    Button(
+                        onClick = {
+                            showClearChatDialog = false
+                            viewModel.clearCurrentChat()
+                            android.widget.Toast.makeText(context, "Chat cleared", android.widget.Toast.LENGTH_SHORT).show()
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
+                    ) {
+                        Text("CLEAR", fontWeight = FontWeight.Bold)
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { showClearChatDialog = false }) {
+                        Text("CANCEL")
+                    }
+                }
             )
         }
     }
@@ -1128,7 +1381,7 @@ fun PeersRow(
 @Composable
 fun MessageBubble(message: Message, myDeviceId: String, onLongPress: () -> Unit = {}) {
     val isMe = message.isMine
-    val isSosAlert = message.payload.startsWith("🆘")
+    val isSosAlert = message.payload.startsWith("🆘") || message.payload.contains("EMERGENCY BROADCAST")
 
     val bubbleColor = if (isSosAlert) {
         MaterialTheme.colorScheme.tertiaryContainer // Alert red container ONLY for SOS!
@@ -1474,176 +1727,4 @@ fun VoiceMessagePlayer(
     }
 }
 
-/**
- * Automated MANET Benchmark Runner Dialog
- * Sends N Sequenced Messages, Measures Latency (RTT), Hops, PDR, and Exports CSV.
- */
-@Composable
-fun BenchmarkDialog(
-    viewModel: RelayViewModel,
-    onDismiss: () -> Unit
-) {
-    val context = LocalContext.current
-    val benchManager = viewModel.benchmarkManager
-    val isRunning by (benchManager?.isRunning ?: MutableStateFlow(false)).collectAsState()
-    val liveProgress by (benchManager?.liveProgress ?: MutableStateFlow("")).collectAsState()
-    val summary by (benchManager?.lastSummary ?: MutableStateFlow<BenchmarkSummary?>(null)).collectAsState()
 
-    var packetCountText by remember { mutableStateOf("30") }
-    var intervalMsText by remember { mutableStateOf("500") }
-
-    AlertDialog(
-        onDismissRequest = { if (!isRunning) onDismiss() },
-        title = {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(text = "📊", fontSize = 20.sp)
-                Spacer(modifier = Modifier.width(8.dp))
-                Text(
-                    text = "MANET Telemetry & Benchmark",
-                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold)
-                )
-            }
-        },
-        text = {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(vertical = 4.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                Text(
-                    text = "Transmits N sequenced test packets through mesh, measures round-trip latency (RTT), hop counts, and Packet Delivery Ratio (PDR). Automatically exports to CSV.",
-                    style = MaterialTheme.typography.bodySmall.copy(
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        lineHeight = 16.sp
-                    )
-                )
-
-                if (!isRunning && summary == null) {
-                    OutlinedTextField(
-                        value = packetCountText,
-                        onValueChange = { packetCountText = it },
-                        label = { Text("Number of Packets (e.g. 30, 50, 100)") },
-                        modifier = Modifier.fillMaxWidth(),
-                        singleLine = true
-                    )
-
-                    OutlinedTextField(
-                        value = intervalMsText,
-                        onValueChange = { intervalMsText = it },
-                        label = { Text("Interval per packet (ms, e.g. 500)") },
-                        modifier = Modifier.fillMaxWidth(),
-                        singleLine = true
-                    )
-
-                    Text(
-                        text = "Destination: ALL MESH NODES (Broadcast Flood)",
-                        style = MaterialTheme.typography.labelSmall.copy(
-                            color = MaterialTheme.colorScheme.primary,
-                            fontWeight = FontWeight.Bold
-                        )
-                    )
-                }
-
-                if (isRunning) {
-                    Surface(
-                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.2f),
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary),
-                        shape = RoundedCornerShape(8.dp),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Column(modifier = Modifier.padding(12.dp)) {
-                            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-                            Spacer(modifier = Modifier.height(8.dp))
-                            Text(
-                                text = liveProgress,
-                                style = MaterialTheme.typography.bodySmall.copy(
-                                    fontFamily = FontFamily.Monospace,
-                                    fontWeight = FontWeight.Bold,
-                                    color = MaterialTheme.colorScheme.primary
-                                )
-                            )
-                        }
-                    }
-                }
-
-                summary?.let { res ->
-                    Surface(
-                        color = MaterialTheme.colorScheme.surfaceVariant,
-                        border = BorderStroke(1.dp, Color(0xFF00E676)),
-                        shape = RoundedCornerShape(8.dp),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Column(modifier = Modifier.padding(12.dp)) {
-                            Text(
-                                text = "✅ BENCHMARK RUN COMPLETE",
-                                style = MaterialTheme.typography.labelSmall.copy(
-                                    fontWeight = FontWeight.Black,
-                                    color = Color(0xFF00E676),
-                                    letterSpacing = 1.sp
-                                )
-                            )
-                            Spacer(modifier = Modifier.height(6.dp))
-                            Text("• Session: ${res.sessionId}", fontSize = 11.sp, fontFamily = FontFamily.Monospace)
-                            Text("• Total Packets Sent: ${res.totalSent}", fontSize = 11.sp)
-                            Text("• Packets Echoed: ${res.totalReceived}", fontSize = 11.sp)
-                            Text("• Delivery Ratio (PDR): ${"%.1f".format(res.packetDeliveryRatio)}%", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
-                            Text("• Latency: Min ${res.minLatencyMs}ms | Avg ${"%.1f".format(res.avgLatencyMs)}ms | Max ${res.maxLatencyMs}ms", fontSize = 11.sp)
-                            Spacer(modifier = Modifier.height(10.dp))
-
-                            Button(
-                                onClick = {
-                                    val file = File(res.csvFilePath)
-                                    if (file.exists()) {
-                                        val uri = FileProvider.getUriForFile(context, "com.example.relaynet.fileprovider", file)
-                                        val sendIntent = Intent(Intent.ACTION_SEND).apply {
-                                            type = "text/csv"
-                                            putExtra(Intent.EXTRA_STREAM, uri)
-                                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                                        }
-                                        context.startActivity(Intent.createChooser(sendIntent, "Share Benchmark CSV"))
-                                    }
-                                },
-                                modifier = Modifier.fillMaxWidth(),
-                                colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary)
-                            ) {
-                                Text("📤 Share CSV (Excel / Drive / WhatsApp)")
-                            }
-                        }
-                    }
-                }
-            }
-        },
-        confirmButton = {
-            if (isRunning) {
-                Button(
-                    onClick = { viewModel.cancelBenchmark() },
-                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
-                ) {
-                    Text("Stop Run")
-                }
-            } else if (summary != null) {
-                Button(onClick = onDismiss) {
-                    Text("Close")
-                }
-            } else {
-                Button(
-                    onClick = {
-                        val count = packetCountText.toIntOrNull() ?: 30
-                        val interval = intervalMsText.toLongOrNull() ?: 500L
-                        viewModel.startBenchmark(count, interval, "")
-                    }
-                ) {
-                    Text("🚀 Start Run")
-                }
-            }
-        },
-        dismissButton = {
-            if (!isRunning) {
-                TextButton(onClick = onDismiss) {
-                    Text("Cancel")
-                }
-            }
-        }
-    )
-}

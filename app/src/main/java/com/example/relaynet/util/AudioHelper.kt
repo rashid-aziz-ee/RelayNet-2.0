@@ -5,6 +5,7 @@ import android.media.MediaPlayer
 import android.media.MediaRecorder
 import android.os.Build
 import android.util.Base64
+import android.util.Log
 import java.io.File
 import java.io.FileOutputStream
 
@@ -16,6 +17,7 @@ data class AudioRecordingResult(
 
 object AudioHelper {
 
+    private const val TAG = "AudioHelper"
     private var mediaRecorder: MediaRecorder? = null
     private var mediaPlayer: MediaPlayer? = null
     private var currentRecordingFile: File? = null
@@ -29,17 +31,14 @@ object AudioHelper {
 
     /**
      * Starts recording audio using AMR-NB (Adaptive Multi-Rate Narrowband).
-     * AMR-NB is the gold standard for tactical walkie-talkies and cellular RF.
-     * Produces ultra-compact audio (~1.5 KB per second, no container overhead).
-     * A 2-sec audio is ~3 KB; 5-sec is ~7.5 KB. Easily stays under Nearby 32KB payload limit,
-     * guaranteeing near-instant (< 100ms) radio mesh delivery!
+     * Saves to persistent storage to prevent Room SQLite CursorWindow overflow.
      */
     fun startRecording(context: Context): Boolean {
         return try {
             stopRecording()
             stopPlayback()
 
-            val audioDir = File(context.cacheDir, "audio_notes").apply { mkdirs() }
+            val audioDir = File(context.filesDir, "audio_notes").apply { mkdirs() }
             val outputFile = File(audioDir, "ptt_${System.currentTimeMillis()}.amr")
             currentRecordingFile = outputFile
 
@@ -51,7 +50,7 @@ object AudioHelper {
             }
 
             recorder.apply {
-                setAudioSource(MediaRecorder.AudioSource.MIC)
+                setAudioSource(MediaRecorder.AudioSource.VOICE_COMMUNICATION)
                 setOutputFormat(MediaRecorder.OutputFormat.AMR_NB)
                 setAudioEncoder(MediaRecorder.AudioEncoder.AMR_NB)
                 setOutputFile(outputFile.absolutePath)
@@ -63,7 +62,7 @@ object AudioHelper {
             recordingStartTime = System.currentTimeMillis()
             true
         } catch (e: Exception) {
-            e.printStackTrace()
+            Log.e(TAG, "startRecording failed: ${e.message}", e)
             cleanupRecorder()
             false
         }
@@ -95,7 +94,7 @@ object AudioHelper {
                 null
             }
         } catch (e: Exception) {
-            e.printStackTrace()
+            Log.e(TAG, "stopRecording failed: ${e.message}", e)
             null
         } finally {
             cleanupRecorder()
@@ -118,6 +117,13 @@ object AudioHelper {
         recordingStartTime = 0L
     }
 
+    /**
+     * Universal audio player.
+     * Supports:
+     * 1. Direct local file paths (e.g., /data/user/0/.../voice_123.amr).
+     * 2. Relative filenames in filesDir/audio_notes or cacheDir/audio_notes.
+     * 3. Legacy Base64 audio strings (auto-caches to file before playback).
+     */
     fun playAudio(
         context: Context,
         audioPayloadOrPath: String,
@@ -127,19 +133,28 @@ object AudioHelper {
         stopPlayback()
 
         return try {
-            val audioFile: File = if (audioPayloadOrPath.startsWith("/") || audioPayloadOrPath.startsWith("file://")) {
-                File(audioPayloadOrPath.removePrefix("file://"))
+            val cleanPath = audioPayloadOrPath.trim()
+            val audioFile: File = if (cleanPath.startsWith("/") || cleanPath.startsWith("file://")) {
+                File(cleanPath.removePrefix("file://"))
+            } else if (cleanPath.endsWith(".amr") || cleanPath.endsWith(".c2") || cleanPath.endsWith(".pcm")) {
+                val inFiles = File(File(context.filesDir, "audio_notes"), cleanPath)
+                val inCache = File(File(context.cacheDir, "audio_notes"), cleanPath)
+                if (inFiles.exists()) inFiles else inCache
             } else {
-                val audioDir = File(context.cacheDir, "audio_notes").apply { mkdirs() }
+                // Legacy base64 string: Write to disk file to prevent RAM thrashing
+                val audioDir = File(context.filesDir, "audio_notes").apply { mkdirs() }
                 val targetFile = File(audioDir, "cached_${messageId.take(8)}.amr")
                 if (!targetFile.exists() || targetFile.length() == 0L) {
-                    val bytes = Base64.decode(audioPayloadOrPath, Base64.NO_WRAP)
+                    val bytes = Base64.decode(cleanPath, Base64.NO_WRAP)
                     FileOutputStream(targetFile).use { it.write(bytes) }
                 }
                 targetFile
             }
 
-            if (!audioFile.exists()) return false
+            if (!audioFile.exists() || audioFile.length() == 0L) {
+                Log.w(TAG, "Audio file not found: ${audioFile.absolutePath}")
+                return false
+            }
 
             val player = MediaPlayer().apply {
                 setDataSource(audioFile.absolutePath)
@@ -155,7 +170,7 @@ object AudioHelper {
             currentlyPlayingId = messageId
             true
         } catch (e: Exception) {
-            e.printStackTrace()
+            Log.e(TAG, "playAudio failed: ${e.message}", e)
             stopPlayback()
             false
         }

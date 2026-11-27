@@ -23,11 +23,19 @@ interface MessageDao {
     @Query("SELECT * FROM messages WHERE messageId = :messageId LIMIT 1")
     fun getMessageById(messageId: String): Message?
 
-    // NEW: delete a single message by its ID (used for long-press "delete message")
+    // Delete a single message by its ID
     @Query("DELETE FROM messages WHERE messageId = :messageId")
     fun deleteById(messageId: String)
 
-    // NEW: wipe the whole local chat history (used for a "Clear Chat" action)
+    // Delete public group messages
+    @Query("DELETE FROM messages WHERE isBroadcast = 1 OR recipientId = '' OR recipientId IS NULL")
+    fun deleteGroupMessages()
+
+    // Delete private 1-on-1 messages with a specific peer
+    @Query("DELETE FROM messages WHERE recipientId = :peerId OR senderId = :peerId")
+    fun deleteConversationWithPeer(peerId: String)
+
+    // Wipe the whole local chat history
     @Query("DELETE FROM messages")
     fun deleteAll()
 }
