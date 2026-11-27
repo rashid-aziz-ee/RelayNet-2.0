@@ -206,9 +206,8 @@ app/build/outputs/apk/debug/app-debug.apk
 
 ## 👥 Authors & Team BC Crew
 
-* **Rashid Aziz** — Systems Architecture, Wireless Mesh Protocol Engineering, Android Jetpack Compose, & Embedded Hardware Integration.
-* **Ali Abd** — Tactical Audio Engineering, Cryptographic Implementations, & UI/UX.
-* **Hamza** — Field Testing, Telemetry Analytics, & Protocol Validation.
+* **Rashid Aziz** — Systems Architecture, Wireless Mesh Protocol Engineering, Android Jetpack Compose, Field Testing, & Embedded Hardware Integration.
+* **Ali Abd** — Tactical Audio Engineering, Cryptographic Implementations, Telemetry Analytics, & Protocol Validation & UI/UX.
 
 ---
 
@@ -217,4 +216,4 @@ This project is open-source under the [MIT License](LICENSE).
 
 ---
 
-*RelayNet 2.0 Engineering Stack • Last Modified & Verified: November 27, 2026.*
+*RelayNet 2.0 Engineering Stack •
