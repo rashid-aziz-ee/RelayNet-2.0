@@ -8,7 +8,6 @@
 [![Voice Compression: Codec 2](https://img.shields.io/badge/Vocoder-Codec_2_Narrowband-76FF03.svg?style=flat)](https://en.wikipedia.org/wiki/Codec_2)
 [![Security: ECDH + AES-CTR](https://img.shields.io/badge/Security-ECDH_%2B_AES--CTR_E2EE-00C853.svg?style=flat)](https://en.wikipedia.org/wiki/Elliptic-curve_Diffie%E2%80%93Hellman)
 [![Edge AI: Bilingual Triage](https://img.shields.io/badge/Edge_AI-Zero--Cloud_NLP_Triage-FF4081.svg?style=flat)](https://github.com/rashid-aziz-ee/RelayNet-2.0)
-[![Last Update](https://img.shields.io/badge/Last_Updated-Nov_27,_2026_(v2.0_Production)-00E676.svg?style=flat)](https://github.com/rashid-aziz-ee/RelayNet-2.0)
 
 > **Zero Cellular Towers. Zero Wi-Fi Routers. Zero Centralized Servers.**  
 > An autonomous, self-healing Mobile Ad-Hoc Network (MANET) protocol engineered for rapid disaster recovery, cellular blackouts, and tactical first-responder operations.  
