@@ -11,7 +11,6 @@
 
 > **Zero Cellular Towers. Zero Wi-Fi Routers. Zero Centralized Servers.**  
 > An autonomous, self-healing Mobile Ad-Hoc Network (MANET) protocol engineered for rapid disaster recovery, cellular blackouts, and tactical first-responder operations.  
-> *Latest Architecture & Production Documentation Update: November 27, 2026.*
 
 ---
 
