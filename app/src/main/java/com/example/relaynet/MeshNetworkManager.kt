@@ -3,8 +3,11 @@ package com.example.relaynet
 import android.content.Context
 import android.util.Base64
 import com.example.relaynet.data.CryptoEngine
+import com.example.relaynet.data.AuthenticatedPayload
 import com.example.relaynet.data.Message
 import com.example.relaynet.data.RelayNetDatabase
+import com.example.relaynet.mesh.TopologyController
+import com.example.relaynet.mesh.TopologyStats
 import com.google.android.gms.nearby.Nearby
 import com.google.android.gms.nearby.connection.*
 import kotlinx.coroutines.CoroutineScope
@@ -12,30 +15,67 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 
 class MeshNetworkManager(
     private val context: Context,
     private val myDeviceId: String,
-    private val onMessageReceivedCallback: (MessageEnvelope) -> Unit
+    @Volatile private var onMessageReceivedCallback: (MessageEnvelope) -> Unit
 ) {
+
+    fun updateMessageReceivedCallback(callback: (MessageEnvelope) -> Unit) {
+        onMessageReceivedCallback = callback
+    }
 
     private val connectionsClient = Nearby.getConnectionsClient(context)
     private val SERVICE_ID = "com.example.relaynet.MESH_SERVICE"
     private val STRATEGY = Strategy.P2P_CLUSTER
 
-    val connectedPeers = mutableSetOf<String>()
-    val peerDisplayNames = mutableMapOf<String, String>()
-    val endpointToDeviceId = mutableMapOf<String, String>()
-    val deviceIdToEndpoint = mutableMapOf<String, String>()
-    private val seenMessageIds = mutableSetOf<String>()
-    private val pendingConnectingEndpoints = mutableSetOf<String>()
+    val connectedPeers: MutableSet<String> = ConcurrentHashMap.newKeySet()
+    val peerDisplayNames = ConcurrentHashMap<String, String>()
+    val endpointToDeviceId = ConcurrentHashMap<String, String>()
+    val deviceIdToEndpoint = ConcurrentHashMap<String, String>()
+    // Bounded atomic duplicate suppression; Room provides durable message deduplication.
+    private val seenMessageIds = object : LinkedHashMap<String, Unit>(256, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Unit>?): Boolean = size > 20_000
+    }
+    private fun markSeen(id: String): Boolean = synchronized(seenMessageIds) {
+        seenMessageIds.put(id, Unit) == null
+    }
+    private val pendingConnectingEndpoints = ConcurrentHashMap<String, Long>()
+    private val lastSeenFromEndpoint = ConcurrentHashMap<String, Long>()
 
     // Multi-Hop Remote Peers (Discovered via Gossip Announcement through Intermediate Relays)
-    val remotePeerNames = mutableMapOf<String, String>()
-    val remotePeerNextHopEndpoint = mutableMapOf<String, String>()
+    val remotePeerNames = ConcurrentHashMap<String, String>()
+    val remotePeerNextHopEndpoint = ConcurrentHashMap<String, String>()
+
+    // Standby pool for Topology Control: discovered nearby endpoints parked when active K=4 cap is full
+    private val standbyCandidates = ConcurrentHashMap<String, String>()
 
     var onPeersMapChangedCallback: ((Map<String, String>) -> Unit)? = null
     var onRawPacketReceivedCallback: ((rawData: String, fromEndpoint: String) -> Boolean)? = null
+    var onTopologyStatsChangedCallback: ((TopologyStats) -> Unit)? = null
+
+    fun getTopologyStats(): TopologyStats {
+        val directCount = connectedPeers.size
+        val activeMap = getActivePeersMap()
+        val relayedCount = maxOf(0, activeMap.size - directCount)
+        val densityMode = TopologyController.classifyDensity(directCount, activeMap.size)
+        val baseTtl = TopologyController.computeAdaptiveTtl(
+            payload = "",
+            isDirected = false,
+            directPeers = directCount,
+            totalKnownPeers = activeMap.size
+        )
+        return TopologyStats(
+            directNeighborCount = directCount,
+            maxNeighborCap = TopologyController.MAX_DIRECT_NEIGHBORS,
+            relayedNeighborCount = relayedCount,
+            standbyCandidatesCount = standbyCandidates.size,
+            activeBaseTtl = baseTtl,
+            mode = densityMode
+        )
+    }
 
     fun sendRawPacket(dataStr: String) {
         sendToAllPeers(dataStr, null)
@@ -61,13 +101,14 @@ class MeshNetworkManager(
     fun getMyPhoneOrId(): String {
         val prefs = context.getSharedPreferences("relaynet_user_prefs", Context.MODE_PRIVATE)
         val savedPhone = prefs.getString("user_phone", "") ?: ""
-        return if (savedPhone.isNotEmpty()) savedPhone else "Device_$myDeviceId"
+        return if (savedPhone.isNotEmpty()) savedPhone.replace("|", " ").take(64) else "Device_$myDeviceId"
     }
 
     private fun notifyPeersChanged() {
         val map = getActivePeersMap()
         onPeersMapChangedCallback?.invoke(map)
         onPeersChangedCallback?.invoke(map.keys.toSet())
+        onTopologyStatsChangedCallback?.invoke(getTopologyStats())
     }
 
     private val cryptoEngine = CryptoEngine(context)
@@ -77,17 +118,145 @@ class MeshNetworkManager(
     private val meshScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     @Volatile private var isMeshStarted = false
+    @Volatile private var isCyclingRadio = false
+    @Volatile private var lastRadioCycleAt = 0L
+    private var watchdogJob: kotlinx.coroutines.Job? = null
+
+    private fun startWatchdogJob() {
+        if (watchdogJob?.isActive == true) return
+        watchdogJob = meshScope.launch {
+            while (isMeshStarted) {
+                kotlinx.coroutines.delay(8_000L)
+                if (!isMeshStarted) break
+                try {
+                    val now = System.currentTimeMillis()
+
+                    // 1. Expire hung outbound/inbound connection attempts (>10s) so rediscovery isn't blocked
+                    val expiredPending = pendingConnectingEndpoints.entries
+                        .filter { now - it.value > 10_000L }
+                        .map { it.key }
+                    for (ep in expiredPending) {
+                        pendingConnectingEndpoints.remove(ep)
+                        try {
+                            connectionsClient.disconnectFromEndpoint(ep)
+                        } catch (_: Exception) {}
+                        android.util.Log.w("RelayNet", "Watchdog: Expired hung pending handshake for $ep")
+                    }
+
+                    // 2. Heartbeat PING & stale ghost-peer eviction (>24s without PONG/traffic)
+                    val myPubKey = cryptoEngine.getMyPublicKeyBase64()
+                    val pingPayload = Payload.fromBytes("PING|$myDeviceId".toByteArray())
+                    var evictedAny = false
+                    for (ep in connectedPeers.toList()) {
+                        val lastSeen = lastSeenFromEndpoint[ep] ?: now
+                        if (now - lastSeen > 24_000L) {
+                            android.util.Log.w("RelayNet", "Watchdog: Evicting silent ghost peer $ep")
+                            cleanupDeadEndpoint(ep, disconnectFromNearby = true)
+                            evictedAny = true
+                            continue
+                        }
+                        try {
+                            connectionsClient.sendPayload(ep, pingPayload)
+                                .addOnFailureListener { e ->
+                                    android.util.Log.w("RelayNet", "Watchdog async ping failed for $ep: ${e.message}")
+                                    cleanupDeadEndpoint(ep, disconnectFromNearby = true)
+                                    promoteStandbyCandidateIfNeeded()
+                                    cycleDiscoveryAndAdvertising()
+                                }
+                            // If socket is open but peer's deviceId/name wasn't learned yet, re-send KEY_EXCHANGE
+                            if (endpointToDeviceId[ep]?.let { cryptoEngine.getPeerPublicKey(it).isEmpty() } != false) {
+                                sendToPeer("KEY_EXCHANGE|$myDeviceId|${getMyPhoneOrId()}|$myPubKey", ep)
+                            }
+                        } catch (e: Exception) {
+                            android.util.Log.w("RelayNet", "Watchdog: Ping failed for $ep: ${e.message}")
+                            cleanupDeadEndpoint(ep, disconnectFromNearby = true)
+                            evictedAny = true
+                        }
+                    }
+
+                    if (evictedAny) {
+                        promoteStandbyCandidateIfNeeded()
+                        cycleDiscoveryAndAdvertising()
+                    } else if (connectedPeers.isEmpty() && pendingConnectingEndpoints.isEmpty() && now - lastRadioCycleAt > 16_000L) {
+                        // 3. Auto-heal BLE/Wi-Fi Direct radios when stuck at 0 peers
+                        android.util.Log.d("RelayNet", "Watchdog: 0 peers idle, soft-cycling discovery & advertising")
+                        cycleDiscoveryAndAdvertising()
+                    }
+                } catch (e: Exception) {
+                    android.util.Log.e("RelayNet", "Watchdog loop error: ${e.message}")
+                }
+            }
+        }
+    }
+
+    private fun cycleDiscoveryAndAdvertising() {
+        if (!isMeshStarted || isCyclingRadio) return
+        meshScope.launch {
+            if (isCyclingRadio) return@launch
+            isCyclingRadio = true
+            try {
+                lastRadioCycleAt = System.currentTimeMillis()
+                connectionsClient.stopDiscovery()
+                connectionsClient.stopAdvertising()
+                kotlinx.coroutines.delay(500)
+                if (isMeshStarted) {
+                    startAdvertising()
+                    startDiscovery()
+                }
+            } catch (e: Exception) {
+                e.printStackTrace()
+            } finally {
+                isCyclingRadio = false
+            }
+        }
+    }
+
+    private fun cleanupDeadEndpoint(endpointId: String, disconnectFromNearby: Boolean = false) {
+        pendingConnectingEndpoints.remove(endpointId)
+        lastSeenFromEndpoint.remove(endpointId)
+        standbyCandidates.remove(endpointId)
+        val wasConnected = connectedPeers.remove(endpointId)
+        val devId = endpointToDeviceId.remove(endpointId)
+        if (devId != null) {
+            deviceIdToEndpoint.remove(devId, endpointId)
+            if (deviceIdToEndpoint[devId] == null) {
+                peerDisplayNames.remove(devId)
+            }
+            if (wasConnected) {
+                sendToAllPeers("PEER_LOST|$devId", endpointId)
+            }
+        }
+        peerDisplayNames.remove(endpointId)
+
+        val remoteToRemove = remotePeerNextHopEndpoint.filter { it.value == endpointId }.keys.toList()
+        for (rId in remoteToRemove) {
+            remotePeerNextHopEndpoint.remove(rId)
+            remotePeerNames.remove(rId)
+            sendToAllPeers("PEER_LOST|$rId", endpointId)
+        }
+
+        if (disconnectFromNearby) {
+            try {
+                connectionsClient.disconnectFromEndpoint(endpointId)
+            } catch (_: Exception) {}
+        }
+        notifyPeersChanged()
+    }
 
     // --- Core Network Operations ---
     fun startMesh() {
         if (isMeshStarted) return
         isMeshStarted = true
+        lastRadioCycleAt = System.currentTimeMillis()
         startAdvertising()
         startDiscovery()
+        startWatchdogJob()
     }
 
     fun stopMesh() {
         isMeshStarted = false
+        watchdogJob?.cancel()
+        watchdogJob = null
         connectionsClient.stopAdvertising()
         connectionsClient.stopDiscovery()
         connectionsClient.stopAllEndpoints()
@@ -96,27 +265,19 @@ class MeshNetworkManager(
         endpointToDeviceId.clear()
         deviceIdToEndpoint.clear()
         pendingConnectingEndpoints.clear()
+        lastSeenFromEndpoint.clear()
         remotePeerNames.clear()
         remotePeerNextHopEndpoint.clear()
+        standbyCandidates.clear()
         notifyPeersChanged()
     }
 
-    // Call this from onResume() - refreshes discovery without dropping live peer connections or thrashing
+    // Call this from onResume() - cycles both discovery & advertising without dropping live connections
     fun restartMesh() {
         if (!isMeshStarted) {
             startMesh()
         } else {
-            meshScope.launch {
-                try {
-                    connectionsClient.stopDiscovery()
-                    kotlinx.coroutines.delay(400)
-                    if (isMeshStarted) {
-                        startDiscovery()
-                    }
-                } catch (e: Exception) {
-                    e.printStackTrace()
-                }
-            }
+            cycleDiscoveryAndAdvertising()
         }
     }
 
@@ -125,10 +286,11 @@ class MeshNetworkManager(
         meshScope.launch {
             try {
                 android.util.Log.d("RelayNet", "fullMeshRefresh triggered")
-                // 1. Clear remote multi-hop peers so stale/ghost relays are pruned
+                // 1. Clear stale discovery/pending state while keeping live connections to probe
                 remotePeerNames.clear()
                 remotePeerNextHopEndpoint.clear()
                 pendingConnectingEndpoints.clear()
+                standbyCandidates.clear()
 
                 // 2. Active ping probe to test which direct physical links are actually alive
                 val deadEndpoints = mutableListOf<String>()
@@ -136,25 +298,25 @@ class MeshNetworkManager(
                 for (endpoint in connectedPeers.toList()) {
                     try {
                         connectionsClient.sendPayload(endpoint, testPingPayload)
+                            .addOnFailureListener {
+                                cleanupDeadEndpoint(endpoint, disconnectFromNearby = true)
+                                promoteStandbyCandidateIfNeeded()
+                            }
                     } catch (e: Exception) {
                         deadEndpoints.add(endpoint)
                     }
                 }
                 for (dead in deadEndpoints) {
-                    connectedPeers.remove(dead)
-                    val devId = endpointToDeviceId.remove(dead)
-                    if (devId != null) {
-                        deviceIdToEndpoint.remove(devId)
-                        peerDisplayNames.remove(devId)
-                    }
-                    peerDisplayNames.remove(dead)
+                    cleanupDeadEndpoint(dead, disconnectFromNearby = true)
                 }
 
                 // 3. Cycle Google Nearby discovery & advertising cleanly with small delay
+                isMeshStarted = true
+                startWatchdogJob()
+                lastRadioCycleAt = System.currentTimeMillis()
                 connectionsClient.stopDiscovery()
                 connectionsClient.stopAdvertising()
-                kotlinx.coroutines.delay(400)
-                isMeshStarted = true
+                kotlinx.coroutines.delay(500)
                 startAdvertising()
                 startDiscovery()
 
@@ -207,50 +369,79 @@ class MeshNetworkManager(
             }
     }
 
-    // Broadcast or Direct Message sending
-    fun broadcastNewMessage(text: String, myName: String) {
-        broadcastNewMessage(text, myName, "", "")
-    }
-
+    // A successful Nearby Task means link submission, never final recipient delivery.
     fun broadcastNewMessage(
         text: String,
         myName: String,
-        recipientId: String,
-        recipientName: String,
+        recipientId: String = "",
+        recipientName: String = "",
         explicitMessageId: String? = null
     ) {
         meshScope.launch {
+            val messageId = explicitMessageId ?: UUID.randomUUID().toString()
+            val transient = isTransient(text)
+            var ttl = TopologyController.DEFAULT_TTL
+            fun status(value: String) {
+                if (!transient) messageDao.updateOutgoingStatus(messageId, value, ttl)
+            }
             try {
-                val messageId = explicitMessageId ?: UUID.randomUUID().toString()
-                val timestamp = System.currentTimeMillis()
-                val isDirected = recipientId.isNotBlank() && !text.contains("EMERGENCY BROADCAST FROM")
-                val isBroadcast = !isDirected
-
-                val effectiveRecipientId = if (isDirected) recipientId.trim() else ""
-                val effectiveRecipientName = if (isDirected) recipientName.trim() else ""
-
-                val payloadToSend = if (effectiveRecipientId.isEmpty()) {
-                    // group/broadcast chat - no single peer to encrypt for
-                    text
-                } else {
-                    cryptoEngine.encryptForPeer(text, effectiveRecipientId)
+                ttl = TopologyController.computeAdaptiveTtl(text, recipientId.isNotBlank(),
+                    connectedPeers.size, getActivePeersMap().size)
+                val frame = MeshWire(messageId, myDeviceId, myName, text,
+                    System.currentTimeMillis(), ttl, recipientId, recipientName, ttl, transient)
+                val payload = if (recipientId.isEmpty()) text else {
+                    cryptoEngine.encryptForPeer(text, recipientId, frame.associatedData())
+                        ?: run { status("KEY_REQUIRED"); return@launch }
                 }
-
-                seenMessageIds.add(messageId)
-
-                // Protect wire protocol from pipe character collision in payload
-                val safePayload = payloadToSend.replace("|", "¦")
-                val messageRawString = "$messageId|$myDeviceId|$myName|$safePayload|$timestamp|3|$effectiveRecipientId|$effectiveRecipientName"
-                sendToAllPeers(messageRawString, null)
+                val raw = frame.copy(payload = payload).encode()
+                val bytes = raw.toByteArray(Charsets.UTF_8)
+                if (bytes.size > MeshWire.MAX_WIRE_BYTES) {
+                    status("TOO_LARGE")
+                    return@launch
+                }
+                val endpoints = connectedPeers.toList()
+                if (!isMeshStarted || endpoints.isEmpty()) {
+                    status("NOT_SENT")
+                    return@launch
+                }
+                markSeen(messageId)
+                val remaining = java.util.concurrent.atomic.AtomicInteger(endpoints.size)
+                val submitted = java.util.concurrent.atomic.AtomicBoolean(false)
+                fun failed() {
+                    if (remaining.decrementAndGet() == 0 && !submitted.get()) {
+                        meshScope.launch { status("NOT_SENT") }
+                    }
+                }
+                for (endpoint in endpoints) {
+                    try {
+                        connectionsClient.sendPayload(endpoint, Payload.fromBytes(bytes))
+                            .addOnSuccessListener {
+                                if (submitted.compareAndSet(false, true)) {
+                                    meshScope.launch { status("SUBMITTED") }
+                                }
+                                remaining.decrementAndGet()
+                            }
+                            .addOnFailureListener { failed() }
+                    } catch (_: Exception) {
+                        failed()
+                    }
+                }
             } catch (e: Exception) {
-                e.printStackTrace()
+                status("NOT_SENT")
+                android.util.Log.e("RelayNet", "Message submission failed", e)
             }
         }
     }
 
+    private fun isTransient(payload: String): Boolean =
+        payload.startsWith("📞") || payload.startsWith("🎤 PTT_DIRECT_VOICE:") ||
+            payload.startsWith("🎤 STREAM_") || payload.startsWith("🎤 PTT_STREAM")
+
     private fun handleIncomingRawData(rawData: String, cameFromEndpoint: String) {
         meshScope.launch {
             try {
+                if (!isMeshStarted || !connectedPeers.contains(cameFromEndpoint)) return@launch
+                if (rawData.toByteArray(Charsets.UTF_8).size > MeshWire.MAX_WIRE_BYTES) return@launch
                 val parts = rawData.split("|")
                 if (parts.isEmpty()) return@launch
 
@@ -258,8 +449,8 @@ class MeshNetworkManager(
 
                 // NEW: Intercept automated benchmark telemetry packets (TEST_PING / TEST_ECHO)
                 if (type == "TEST_PING" || type == "TEST_ECHO") {
-                    val handled = onRawPacketReceivedCallback?.invoke(rawData, cameFromEndpoint) ?: false
-                    if (handled) return@launch
+                    onRawPacketReceivedCallback?.invoke(rawData, cameFromEndpoint)
+                    return@launch
                 }
 
                 // 1. Peer Key Exchange Handshake
@@ -269,12 +460,14 @@ class MeshNetworkManager(
                     val peerName = parts[2]
                     val peerPublicKey = parts[3]
 
-                    connectedPeers.add(cameFromEndpoint)
+                    val expectedId = endpointToDeviceId[cameFromEndpoint]
+                    if ((expectedId != null && expectedId != peerId) ||
+                        !cryptoEngine.savePeerPublicKey(peerId, peerPublicKey)) {
+                        cleanupDeadEndpoint(cameFromEndpoint, disconnectFromNearby = true)
+                        return@launch
+                    }
                     endpointToDeviceId[cameFromEndpoint] = peerId
                     deviceIdToEndpoint[peerId] = cameFromEndpoint
-
-                    cryptoEngine.savePeerPublicKey(peerId, peerPublicKey)
-                    cryptoEngine.savePeerPublicKey(cameFromEndpoint, peerPublicKey)
 
                     if (peerName.isNotEmpty()) {
                         peerDisplayNames[cameFromEndpoint] = peerName
@@ -288,9 +481,14 @@ class MeshNetworkManager(
                     val myPubKey = cryptoEngine.getMyPublicKeyBase64()
                     sendToPeer("KEY_EXCHANGE_ACK|$myDeviceId|${getMyPhoneOrId()}|$myPubKey", cameFromEndpoint)
 
-                    // Multi-hop Gossip Announcement:
+                    // Multi-hop Gossip Announcement with Adaptive Control-Plane TTL:
+                    val announceTtl = TopologyController.computeAnnounceTtl(
+                        directPeers = connectedPeers.size,
+                        totalKnownPeers = getActivePeersMap().size
+                    )
+
                     // A. Announce this newly joined direct peer to all other connected peers
-                    val announceMsg = "PEER_ANNOUNCE|$peerId|$peerName|$peerPublicKey|1|2"
+                    val announceMsg = "PEER_ANNOUNCE|$peerId|$peerName|$peerPublicKey|1|$announceTtl"
                     sendToAllPeers(announceMsg, cameFromEndpoint)
 
                     // B. Announce all other already connected direct peers to this newly joined peer
@@ -300,7 +498,7 @@ class MeshNetworkManager(
                             val otherName = peerDisplayNames[otherDevId] ?: peerDisplayNames[endpoint] ?: otherDevId
                             val otherPubKey = cryptoEngine.getPeerPublicKey(otherDevId).ifEmpty { cryptoEngine.getPeerPublicKey(endpoint) }
                             if (otherPubKey.isNotEmpty()) {
-                                val existingAnnounceMsg = "PEER_ANNOUNCE|$otherDevId|$otherName|$otherPubKey|1|2"
+                                val existingAnnounceMsg = "PEER_ANNOUNCE|$otherDevId|$otherName|$otherPubKey|1|$announceTtl"
                                 sendToPeer(existingAnnounceMsg, cameFromEndpoint)
                             }
                         }
@@ -327,12 +525,14 @@ class MeshNetworkManager(
                     val peerName = parts[2]
                     val peerPublicKey = parts[3]
 
-                    connectedPeers.add(cameFromEndpoint)
+                    val expectedId = endpointToDeviceId[cameFromEndpoint]
+                    if ((expectedId != null && expectedId != peerId) ||
+                        !cryptoEngine.savePeerPublicKey(peerId, peerPublicKey)) {
+                        cleanupDeadEndpoint(cameFromEndpoint, disconnectFromNearby = true)
+                        return@launch
+                    }
                     endpointToDeviceId[cameFromEndpoint] = peerId
                     deviceIdToEndpoint[peerId] = cameFromEndpoint
-
-                    cryptoEngine.savePeerPublicKey(peerId, peerPublicKey)
-                    cryptoEngine.savePeerPublicKey(cameFromEndpoint, peerPublicKey)
 
                     if (peerName.isNotEmpty()) {
                         peerDisplayNames[cameFromEndpoint] = peerName
@@ -384,7 +584,8 @@ class MeshNetworkManager(
                     }
 
                     // Save public key for E2EE encryption
-                    cryptoEngine.savePeerPublicKey(remoteDevId, remotePubKey)
+                    if (ttl !in 1..3 || hopDistance !in 1..5 ||
+                        !cryptoEngine.savePeerPublicKey(remoteDevId, remotePubKey)) return@launch
 
                     // Track remote peer name and next-hop endpoint
                     val label = if (remoteName.contains("via Relay")) remoteName else "$remoteName (via Relay)"
@@ -402,213 +603,60 @@ class MeshNetworkManager(
                     return@launch
                 }
 
-                // 2. Gossip Sync Catalog Received
-                if (type == "SYNC_CATALOG") {
-                    if (parts.size < 3) return@launch
-                    val peerId = parts[1]
-                    val idsCsv = parts[2]
-                    if (idsCsv.isEmpty()) return@launch
+                // Unsafe legacy sync exported plaintext private messages and local audio paths.
+                // Do not accept those frames; a separate ciphertext-only DTN spool is planned.
+                if (type.startsWith("SYNC_")) return@launch
 
-                    val peerIds = idsCsv.split(",")
-                    val myIds = messageDao.getAllMessageIds().toSet()
+                val frame = MeshWire.decode(rawData) ?: return@launch
+                if (frame.senderId == myDeviceId) return@launch
+                val directed = frame.recipientId.isNotEmpty()
+                val forMe = !directed || frame.recipientId == myDeviceId
+                // Never accept unencrypted directed messages; never decrypt traffic for a different ID.
+                if (directed && !frame.payload.startsWith(AuthenticatedPayload.PREFIX)) return@launch
+                if (!directed && (frame.payload.startsWith(AuthenticatedPayload.PREFIX) ||
+                        frame.payload.startsWith("ENC:CTR:"))) return@launch
+                val plaintext = if (directed && forMe) {
+                    cryptoEngine.decryptMessage(frame.payload, frame.associatedData()) ?: return@launch
+                } else frame.payload
+                if (directed && forMe && isTransient(plaintext) != frame.transient) return@launch
+                if (!directed && isTransient(plaintext) != frame.transient) return@launch
+                if (!markSeen(frame.messageId)) return@launch
+                if (!frame.transient && messageDao.existsById(frame.messageId)) return@launch
 
-                    val missingIds = peerIds.filter { !myIds.contains(it) }
-                    if (missingIds.isNotEmpty()) {
-                        sendToPeer("SYNC_REQUEST|$myDeviceId|${missingIds.joinToString(",")}", cameFromEndpoint)
+                var storedPayload = plaintext
+                if (forMe && plaintext.startsWith("🎤 VOICE:")) {
+                    val voiceParts = plaintext.split(":", limit = 3)
+                    if (voiceParts.size != 3) return@launch
+                    // Only accept bytes from the wire, not a sender's arbitrary local filesystem path.
+                    try {
+                        val audioDir = java.io.File(context.filesDir, "audio_notes").apply { mkdirs() }
+                        val file = java.io.File(audioDir, "rx_${frame.messageId}.amr")
+                        file.writeBytes(Base64.decode(voiceParts[2], Base64.NO_WRAP))
+                        storedPayload = "🎤 VOICE:${voiceParts[1]}:${file.absolutePath}"
+                    } catch (_: Exception) {
+                        return@launch
                     }
-                    return@launch
                 }
-
-                // 3. Gossip Sync Catalog Request Received
-                if (type == "SYNC_REQUEST") {
-                    if (parts.size < 3) return@launch
-                    val peerId = parts[1]
-                    val requestedIdsCsv = parts[2]
-                    if (requestedIdsCsv.isEmpty()) return@launch
-
-                    val requestedIds = requestedIdsCsv.split(",")
-                    for (id in requestedIds) {
-                        val msg = messageDao.getMessageById(id) ?: continue
-                        val safePayload = msg.payload.replace("|", "¦")
-                        val syncStr = "SYNC_DELIVERY|$myDeviceId|${msg.messageId}|${msg.senderId}|${msg.senderName}|$safePayload|${msg.originTimestamp}|${msg.ttl}|${msg.recipientId}|${msg.recipientName}"
-                        sendToPeer(syncStr, cameFromEndpoint)
-                    }
-                    return@launch
+                if (!frame.transient) {
+                    messageDao.insert(Message(
+                        messageId = frame.messageId, senderId = frame.senderId, senderName = frame.senderName,
+                        originTimestamp = frame.timestamp, payload = storedPayload,
+                        hopCount = frame.initialTtl - frame.ttl + 1, ttl = frame.ttl,
+                        isMine = false, isBroadcast = !directed,
+                        deliveryStatus = if (forMe) "DELIVERED" else "RELAYED",
+                        recipientId = frame.recipientId, recipientName = frame.recipientName
+                    ))
                 }
-
-                // 4. Gossip Sync Catalog Delivery Received
-                if (type == "SYNC_DELIVERY") {
-                    if (parts.size < 10) return@launch
-                    val msgId = parts[2]
-                    if (messageDao.existsById(msgId)) return@launch
-
-                    if (!connectedPeers.contains(cameFromEndpoint)) {
-                        connectedPeers.add(cameFromEndpoint)
-                        notifyPeersChanged()
-                    }
-
-                    val senderId = parts[3]
-                    val senderName = parts[4]
-                    val payload = parts[5].replace("¦", "|")
-                    val timestamp = parts[6].toLongOrNull() ?: System.currentTimeMillis()
-                    val ttl = parts[7].toIntOrNull() ?: 1
-                    val rawRecipientId = if (parts.size > 8) parts[8].trim() else ""
-                    val rawRecipientName = if (parts.size > 9) parts[9].trim() else ""
-
-                    val isEncrypted = payload.startsWith("ENC:CTR:")
-                    val decryptedPayload = if (isEncrypted) cryptoEngine.decryptMessage(payload) else payload
-                    val isDecryptedSuccessfully = isEncrypted && !decryptedPayload.startsWith("ENC:CTR:")
-
-                    // A message is a group broadcast ONLY if recipient is empty/null or explicit global emergency broadcast
-                    val isDirected = rawRecipientId.isNotEmpty() && rawRecipientId != "null" && !decryptedPayload.contains("EMERGENCY BROADCAST FROM")
-                    val isGroupBroadcast = !isDirected
-                    val effectiveRecipientId = if (isDirected) rawRecipientId else ""
-                    val isE2EE = isEncrypted && isDirected && effectiveRecipientId.isNotEmpty()
-                    val isDirectedToMe = isDirected && ((effectiveRecipientId == myDeviceId) || (effectiveRecipientId == getMyPhoneOrId()) || (isDecryptedSuccessfully && effectiveRecipientId.isNotEmpty()))
-                    val isForMe = isGroupBroadcast || isDirectedToMe
-
-                    val payloadToStore = if (isDirectedToMe) decryptedPayload else payload
-
-                    val isPttTransient = decryptedPayload.startsWith("📞") || decryptedPayload.startsWith("🎤 PTT_DIRECT_VOICE:") || decryptedPayload.startsWith("🎤 STREAM_") || decryptedPayload.startsWith("🎤 PTT_STREAM")
-                    if (!isPttTransient) {
-                        val message = Message(
-                            messageId = msgId,
-                            senderId = senderId,
-                            senderName = senderName,
-                            originTimestamp = timestamp,
-                            payload = payloadToStore,
-                            hopCount = maxOf(0, 3 - ttl),
-                            ttl = ttl,
-                            isMine = (senderId == myDeviceId),
-                            isBroadcast = isGroupBroadcast,
-                            deliveryStatus = if (senderId == myDeviceId) "SENT" else if (isForMe) "DELIVERED" else "RELAYED",
-                            recipientId = effectiveRecipientId,
-                            recipientName = if (isGroupBroadcast) "" else rawRecipientName
-                        )
-                        messageDao.insert(message)
-                    }
-
-                    // Relay message to other nodes
-                    if (ttl > 1) {
-                        val nextTtl = ttl - 1
-                        val safeRelayPayload = payload.replace("|", "¦")
-                        val relayedSyncStr = "SYNC_DELIVERY|$myDeviceId|$msgId|$senderId|$senderName|$safeRelayPayload|$timestamp|$nextTtl|$effectiveRecipientId|$rawRecipientName"
-                        sendToAllPeers(relayedSyncStr, cameFromEndpoint)
-                    }
-
-                    // If meant for us, alert UI flow
-                    if (isForMe || senderId == myDeviceId) {
-                        val envelope = MessageEnvelope(
-                            messageId = msgId,
-                            senderId = senderId,
-                            senderName = senderName,
-                            payload = decryptedPayload,
-                            timestamp = timestamp,
-                            ttl = ttl,
-                            recipientId = effectiveRecipientId,
-                            isE2EE = isE2EE
-                        )
-                        onMessageReceivedCallback(envelope)
-                    }
-                    return@launch
+                // Real-time audio remains single-hop; persistent frames can be forwarded across multiple links.
+                if (!frame.transient && frame.ttl > 1 && !(directed && forMe)) {
+                    sendToAllPeers(frame.copy(ttl = frame.ttl - 1).encode(), cameFromEndpoint)
                 }
-
-                // 5. Standard Real-Time Flood Protocol
-                if (parts.size >= 6) {
-                    val mId = parts[0]
-                    if (seenMessageIds.contains(mId)) return@launch
-                    seenMessageIds.add(mId)
-
-                    if (!connectedPeers.contains(cameFromEndpoint)) {
-                        connectedPeers.add(cameFromEndpoint)
-                        notifyPeersChanged()
-                    }
-
-                    val senderId = parts[1]
-                    val senderName = parts[2]
-                    val encryptedPayload = parts[3].replace("¦", "|")
-                    val timestamp = parts[4].toLongOrNull() ?: System.currentTimeMillis()
-                    val ttl = parts[5].toIntOrNull() ?: 1
-                    val rawRecipientId = if (parts.size > 6) parts[6].trim() else ""
-                    val rawRecipientName = if (parts.size > 7) parts[7].trim() else ""
-
-                    val isEncrypted = encryptedPayload.startsWith("ENC:CTR:")
-                    val decryptedPayload = if (isEncrypted) cryptoEngine.decryptMessage(encryptedPayload) else encryptedPayload
-                    val isDecryptedSuccessfully = isEncrypted && !decryptedPayload.startsWith("ENC:CTR:")
-
-                    // A message is a group broadcast ONLY if recipient is empty/null or explicit global emergency broadcast
-                    val isDirected = rawRecipientId.isNotEmpty() && rawRecipientId != "null" && !decryptedPayload.contains("EMERGENCY BROADCAST FROM")
-                    val isGroupBroadcast = !isDirected
-                    val effectiveRecipientId = if (isDirected) rawRecipientId else ""
-                    val isE2EE = isEncrypted && isDirected && effectiveRecipientId.isNotEmpty()
-                    val isDirectedToMe = isDirected && ((effectiveRecipientId == myDeviceId) || (effectiveRecipientId == getMyPhoneOrId()) || (isDecryptedSuccessfully && effectiveRecipientId.isNotEmpty()))
-                    val isForMe = isGroupBroadcast || isDirectedToMe
-
-                    var payloadToStore = if (isDirectedToMe) decryptedPayload else encryptedPayload
-
-                    // Safe Voice Note Storage: Never store massive base64 in SQLite CursorWindow!
-                    if (payloadToStore.startsWith("🎤 VOICE:")) {
-                        val vParts = payloadToStore.split(":", limit = 3)
-                        if (vParts.size >= 3) {
-                            val durationSec = vParts[1]
-                            val audioBase64 = vParts[2]
-                            try {
-                                if (!audioBase64.startsWith("/")) {
-                                    val audioDir = java.io.File(context.filesDir, "audio_notes").apply { mkdirs() }
-                                    val f = java.io.File(audioDir, "rx_${mId.take(8)}.amr")
-                                    if (!f.exists() || f.length() == 0L) {
-                                        val b = Base64.decode(audioBase64, Base64.NO_WRAP)
-                                        java.io.FileOutputStream(f).use { it.write(b) }
-                                    }
-                                    payloadToStore = "🎤 VOICE:$durationSec:${f.absolutePath}"
-                                }
-                            } catch (_: Exception) {}
-                        }
-                    }
-
-                    val envelope = MessageEnvelope(
-                        messageId = mId,
-                        senderId = senderId,
-                        senderName = senderName,
-                        payload = decryptedPayload,
-                        timestamp = timestamp,
-                        ttl = ttl,
-                        recipientId = effectiveRecipientId,
-                        isE2EE = isE2EE
-                    )
-
-                    // Store in database (skip transient PTT signaling & live audio stream packets)
-                    val isPttTransient = decryptedPayload.startsWith("📞") || decryptedPayload.startsWith("🎤 PTT_DIRECT_VOICE:") || decryptedPayload.startsWith("🎤 STREAM_") || decryptedPayload.startsWith("🎤 PTT_STREAM")
-                    if (!isPttTransient) {
-                        val message = Message(
-                            messageId = mId,
-                            senderId = senderId,
-                            senderName = senderName,
-                            originTimestamp = timestamp,
-                            payload = payloadToStore,
-                            hopCount = maxOf(0, 3 - ttl),
-                            ttl = ttl,
-                            isMine = (senderId == myDeviceId),
-                            isBroadcast = isGroupBroadcast,
-                            deliveryStatus = if (senderId == myDeviceId) "SENT" else if (isForMe) "DELIVERED" else "RELAYED",
-                            recipientId = effectiveRecipientId,
-                            recipientName = if (isGroupBroadcast) "" else rawRecipientName
-                        )
-                        messageDao.insert(message)
-                    }
-
-                    // Forward packet to peers (Do NOT re-relay transient real-time audio streams to prevent echo loops!)
-                    if (ttl > 1 && !isPttTransient) {
-                        val nextTtl = ttl - 1
-                        val safeRelayPayload = encryptedPayload.replace("|", "¦")
-                        val relayedRawString = "$mId|$senderId|$senderName|$safeRelayPayload|$timestamp|$nextTtl|$effectiveRecipientId|$rawRecipientName"
-                        sendToAllPeers(relayedRawString, cameFromEndpoint)
-                    }
-
-                    // If readable locally, notify viewmodel
-                    if (isForMe || senderId == myDeviceId) {
-                        onMessageReceivedCallback(envelope)
-                    }
+                if (forMe) {
+                    onMessageReceivedCallback(MessageEnvelope(
+                        messageId = frame.messageId, senderId = frame.senderId, senderName = frame.senderName,
+                        payload = storedPayload, timestamp = frame.timestamp, ttl = frame.ttl,
+                        recipientId = frame.recipientId, isE2EE = directed, initialTtl = frame.initialTtl
+                    ))
                 }
             } catch (e: Exception) {
                 e.printStackTrace()
@@ -616,59 +664,48 @@ class MeshNetworkManager(
         }
     }
 
-    private fun sendToAllPeers(dataStr: String, excludeEndpoint: String?) {
-        val payload = Payload.fromBytes(dataStr.toByteArray())
-        val deadPeers = mutableListOf<String>()
-        val excludeDevId = if (excludeEndpoint != null) endpointToDeviceId[excludeEndpoint] else null
-        for (peerEndpoint in connectedPeers) {
-            if (peerEndpoint != excludeEndpoint && endpointToDeviceId[peerEndpoint] != excludeEndpoint && peerEndpoint != excludeDevId) {
-                try {
-                    connectionsClient.sendPayload(peerEndpoint, payload)
-                } catch (e: Exception) {
-                    e.printStackTrace()
+    private fun sendPayloadSafe(endpoint: String, payload: Payload): Boolean {
+        return try {
+            connectionsClient.sendPayload(endpoint, payload)
+                .addOnFailureListener { e ->
                     if (e !is IllegalArgumentException) {
-                        deadPeers.add(peerEndpoint)
+                        android.util.Log.w("RelayNet", "Async sendPayload failed for $endpoint: ${e.message}")
+                        cleanupDeadEndpoint(endpoint, disconnectFromNearby = true)
+                        promoteStandbyCandidateIfNeeded()
                     }
                 }
+            true
+        } catch (e: Exception) {
+            e.printStackTrace()
+            if (e !is IllegalArgumentException) {
+                cleanupDeadEndpoint(endpoint, disconnectFromNearby = true)
+                promoteStandbyCandidateIfNeeded()
             }
+            false
         }
-        if (deadPeers.isNotEmpty()) {
-            for (p in deadPeers) {
-                connectedPeers.remove(p)
-                val devId = endpointToDeviceId.remove(p)
-                if (devId != null) {
-                    deviceIdToEndpoint.remove(devId)
-                    peerDisplayNames.remove(devId)
-                }
-                peerDisplayNames.remove(p)
+    }
+
+    private fun sendToAllPeers(dataStr: String, excludeEndpoint: String?) {
+        val bytes = dataStr.toByteArray(Charsets.UTF_8)
+        if (bytes.size > MeshWire.MAX_WIRE_BYTES) return
+        val excludeDevId = excludeEndpoint?.let { endpointToDeviceId[it] }
+        for (peerEndpoint in connectedPeers.toList()) {
+            if (peerEndpoint != excludeEndpoint && (excludeDevId == null || endpointToDeviceId[peerEndpoint] != excludeDevId)) {
+                sendPayloadSafe(peerEndpoint, Payload.fromBytes(bytes))
             }
-            notifyPeersChanged()
         }
     }
 
     private fun sendToPeer(dataStr: String, peerIdOrEndpoint: String) {
         val endpoint = deviceIdToEndpoint[peerIdOrEndpoint] ?: peerIdOrEndpoint
-        try {
-            val payload = Payload.fromBytes(dataStr.toByteArray())
-            connectionsClient.sendPayload(endpoint, payload)
-        } catch (e: Exception) {
-            e.printStackTrace()
-            if (e !is IllegalArgumentException) {
-                connectedPeers.remove(endpoint)
-                val devId = endpointToDeviceId.remove(endpoint)
-                if (devId != null) {
-                    deviceIdToEndpoint.remove(devId)
-                    peerDisplayNames.remove(devId)
-                }
-                peerDisplayNames.remove(endpoint)
-                notifyPeersChanged()
-            }
-        }
+        val payload = Payload.fromBytes(dataStr.toByteArray())
+        sendPayloadSafe(endpoint, payload)
     }
 
     // --- Google Nearby Callbacks Boilerplate ---
     private val payloadCallback = object : PayloadCallback() {
         override fun onPayloadReceived(endpointId: String, payload: Payload) {
+            lastSeenFromEndpoint[endpointId] = System.currentTimeMillis()
             if (payload.type == Payload.Type.BYTES) {
                 val rawData = String(payload.asBytes()!!)
                 handleIncomingRawData(rawData, endpointId)
@@ -681,10 +718,34 @@ class MeshNetworkManager(
 
     private val connectionLifecycleCallback = object : ConnectionLifecycleCallback() {
         override fun onConnectionInitiated(endpointId: String, info: ConnectionInfo) {
+            if (!isMeshStarted) { connectionsClient.rejectConnection(endpointId); return }
             android.util.Log.d("RelayNet", "Connection initiated with $endpointId (${info.endpointName})")
             val peerParts = info.endpointName.split("|")
             val peerName = peerParts.getOrNull(0) ?: info.endpointName
             val peerDeviceId = if (peerParts.size > 1) peerParts[1] else ""
+
+            // Evict stale ghost socket if the same device reappeared on a new Nearby endpointId
+            val existingEp = if (peerDeviceId.isNotEmpty()) deviceIdToEndpoint[peerDeviceId] else null
+            if (existingEp != null && existingEp != endpointId && connectedPeers.contains(existingEp)) {
+                android.util.Log.w("RelayNet", "Inbound $peerDeviceId on new endpoint $endpointId; evicting stale $existingEp")
+                cleanupDeadEndpoint(existingEp, disconnectFromNearby = true)
+            }
+
+            // Topology Control hard cap: Protect Wi-Fi Direct Group Owner from >5 sockets in dense crowds
+            if (!TopologyController.canAcceptInboundConnection(
+                    connectedPeers.size + pendingConnectingEndpoints.keys.count { it != endpointId })) {
+                android.util.Log.w(
+                    "RelayNet",
+                    "Topology Control: Rejecting inbound $endpointId (active=${connectedPeers.size} >= hardCap=${TopologyController.MAX_HARD_NEIGHBORS})"
+                )
+                if (peerDeviceId.isNotEmpty() && !deviceIdToEndpoint.containsKey(peerDeviceId)) {
+                    standbyCandidates[endpointId] = peerDeviceId
+                    if (peerName.isNotEmpty()) peerDisplayNames[peerDeviceId] = peerName
+                }
+                connectionsClient.rejectConnection(endpointId)
+                onTopologyStatsChangedCallback?.invoke(getTopologyStats())
+                return
+            }
 
             if (peerDeviceId.isNotEmpty()) {
                 endpointToDeviceId[endpointId] = peerDeviceId
@@ -696,68 +757,91 @@ class MeshNetworkManager(
                     peerDisplayNames[peerDeviceId] = peerName
                 }
             }
+            pendingConnectingEndpoints[endpointId] = System.currentTimeMillis()
             connectionsClient.acceptConnection(endpointId, payloadCallback)
                 .addOnFailureListener { e ->
                     android.util.Log.e("RelayNet", "acceptConnection to $endpointId failed: ${e.message}")
+                    pendingConnectingEndpoints.remove(endpointId)
                 }
         }
         override fun onConnectionResult(endpointId: String, result: ConnectionResolution) {
             pendingConnectingEndpoints.remove(endpointId)
+            if (!isMeshStarted) { connectionsClient.disconnectFromEndpoint(endpointId); return }
             val isSuccess = result.status.isSuccess || result.status.statusCode == ConnectionsStatusCodes.STATUS_ALREADY_CONNECTED_TO_ENDPOINT
             if (isSuccess) {
                 android.util.Log.d("RelayNet", "Connection successful with $endpointId (code: ${result.status.statusCode})")
+                standbyCandidates.remove(endpointId)
                 connectedPeers.add(endpointId)
+                lastSeenFromEndpoint[endpointId] = System.currentTimeMillis()
                 notifyPeersChanged()
 
                 // Send key exchange payload instantly with human name/phone
                 val myPubKey = cryptoEngine.getMyPublicKeyBase64()
-                sendToPeer("KEY_EXCHANGE|$myDeviceId|${getMyPhoneOrId()}|$myPubKey", endpointId)
+                val handshakeMsg = "KEY_EXCHANGE|$myDeviceId|${getMyPhoneOrId()}|$myPubKey"
+                sendToPeer(handshakeMsg, endpointId)
+
+                // Safety retry 1.5s later in case first payload raced with Nearby stream setup
+                meshScope.launch {
+                    kotlinx.coroutines.delay(1500)
+                    if (connectedPeers.contains(endpointId) && endpointToDeviceId[endpointId]?.let { cryptoEngine.getPeerPublicKey(it).isEmpty() } != false) {
+                        sendToPeer(handshakeMsg, endpointId)
+                    }
+                }
             } else {
                 android.util.Log.w("RelayNet", "Connection result not success: ${result.status.statusCode} ${result.status.statusMessage}")
-                val devId = endpointToDeviceId.remove(endpointId)
-                if (devId != null) {
-                    deviceIdToEndpoint.remove(devId)
-                    peerDisplayNames.remove(devId)
-                }
-                peerDisplayNames.remove(endpointId)
-                // If a connection failed (collision or radio busy), recover by soft-cycling discovery after 2s
+                cleanupDeadEndpoint(endpointId, disconnectFromNearby = true)
+                // If a connection failed (collision or radio busy), recover by soft-cycling discovery & advertising after 1.5s
                 meshScope.launch {
-                    kotlinx.coroutines.delay(2000)
-                    restartMesh()
+                    kotlinx.coroutines.delay(1500)
+                    if (isMeshStarted) cycleDiscoveryAndAdvertising()
                 }
             }
         }
         override fun onDisconnected(endpointId: String) {
+            if (!isMeshStarted) return
             android.util.Log.d("RelayNet", "Peer disconnected: $endpointId")
-            pendingConnectingEndpoints.remove(endpointId)
-            connectedPeers.remove(endpointId)
-            val devId = endpointToDeviceId.remove(endpointId)
-            if (devId != null) {
-                deviceIdToEndpoint.remove(devId)
-                peerDisplayNames.remove(devId)
-                // Cascade PEER_LOST to mesh so ghost peers are removed immediately
-                sendToAllPeers("PEER_LOST|$devId", endpointId)
+            cleanupDeadEndpoint(endpointId, disconnectFromNearby = false)
+
+            // Self-healing Topology Control: promote a standby candidate if degree dropped below K
+            promoteStandbyCandidateIfNeeded()
+
+            // Refresh discovery & advertising so that the peer (or new peers) reconnect quickly
+            if (isMeshStarted) cycleDiscoveryAndAdvertising()
+        }
+    }
+
+    /**
+     * Self-healing backfill: When an active peer drops and degree < K, promote a parked standby candidate.
+     */
+    private fun promoteStandbyCandidateIfNeeded() {
+        if (!isMeshStarted || !TopologyController.canInitiateOutboundConnection(connectedPeers.size, pendingConnectingEndpoints.size)) {
+            return
+        }
+        val iterator = standbyCandidates.entries.iterator()
+        while (iterator.hasNext()) {
+            val (candEndpoint, candDevId) = iterator.next()
+            iterator.remove()
+            val alreadyConnectedToDev = candDevId.isNotEmpty() &&
+                deviceIdToEndpoint[candDevId]?.let { connectedPeers.contains(it) } == true
+            if (!connectedPeers.contains(candEndpoint) && !alreadyConnectedToDev) {
+                android.util.Log.d("RelayNet", "Topology Control: Promoting standby candidate $candEndpoint ($candDevId)")
+                if (candDevId.isNotEmpty()) {
+                    endpointToDeviceId[candEndpoint] = candDevId
+                    deviceIdToEndpoint[candDevId] = candEndpoint
+                }
+                requestConnectionSafe(candEndpoint)
+                onTopologyStatsChangedCallback?.invoke(getTopologyStats())
+                break
             }
-            peerDisplayNames.remove(endpointId)
-
-            // Remove any multi-hop remote peers that were reached through this disconnected endpoint
-            val remoteToRemove = remotePeerNextHopEndpoint.filter { it.value == endpointId }.keys.toList()
-            for (rId in remoteToRemove) {
-                remotePeerNextHopEndpoint.remove(rId)
-                remotePeerNames.remove(rId)
-                sendToAllPeers("PEER_LOST|$rId", endpointId)
-            }
-
-            notifyPeersChanged()
-
-            // Refresh discovery so that the peer (or new peers) reconnect quickly
-            restartMesh()
         }
     }
 
     private fun requestConnectionSafe(endpointId: String) {
-        if (connectedPeers.contains(endpointId) || pendingConnectingEndpoints.contains(endpointId)) return
-        pendingConnectingEndpoints.add(endpointId)
+        if (!isMeshStarted || connectedPeers.contains(endpointId) || pendingConnectingEndpoints.containsKey(endpointId)) return
+        if (!TopologyController.canInitiateOutboundConnection(connectedPeers.size, pendingConnectingEndpoints.size)) {
+            return
+        }
+        pendingConnectingEndpoints[endpointId] = System.currentTimeMillis()
         val myEndpointName = "${getMyPhoneOrId()}|$myDeviceId"
         connectionsClient.requestConnection(myEndpointName, endpointId, connectionLifecycleCallback)
             .addOnFailureListener { e ->
@@ -768,10 +852,51 @@ class MeshNetworkManager(
 
     private val endpointDiscoveryCallback = object : EndpointDiscoveryCallback() {
         override fun onEndpointFound(endpointId: String, info: DiscoveredEndpointInfo) {
+            if (!isMeshStarted) return
             android.util.Log.d("RelayNet", "Endpoint discovered: $endpointId (${info.endpointName})")
             val peerParts = info.endpointName.split("|")
             val peerName = peerParts.getOrNull(0) ?: info.endpointName
             val peerDeviceId = if (peerParts.size > 1) peerParts[1] else ""
+
+            // 0. If this same deviceId was connected on an OLD Nearby endpointId, the remote app restarted:
+            // evict the stale ghost socket immediately so we can connect on the fresh endpointId!
+            val existingEp = if (peerDeviceId.isNotEmpty()) deviceIdToEndpoint[peerDeviceId] else null
+            if (existingEp != null && existingEp != endpointId) {
+                if (connectedPeers.contains(existingEp)) {
+                    android.util.Log.w("RelayNet", "Peer $peerDeviceId rediscovered on new endpoint $endpointId; evicting ghost $existingEp")
+                    cleanupDeadEndpoint(existingEp, disconnectFromNearby = true)
+                } else {
+                    pendingConnectingEndpoints.remove(existingEp)
+                }
+            }
+
+            // 1. If already connected to this exact endpoint, skip
+            if (connectedPeers.contains(endpointId)) {
+                return
+            }
+
+            // 2. If already in-flight connecting (unless expired >10s), skip
+            val pendingStarted = pendingConnectingEndpoints[endpointId]
+            if (pendingStarted != null) {
+                if (System.currentTimeMillis() - pendingStarted < 10_000L) {
+                    return
+                }
+                pendingConnectingEndpoints.remove(endpointId)
+            }
+
+            // 3. Topology Control (Max K=4 Active Neighbors): Park extra discovered nodes in standby pool
+            if (!TopologyController.canInitiateOutboundConnection(connectedPeers.size, pendingConnectingEndpoints.size)) {
+                standbyCandidates[endpointId] = peerDeviceId
+                if (peerName.isNotEmpty() && peerDeviceId.isNotEmpty()) {
+                    peerDisplayNames.putIfAbsent(peerDeviceId, peerName)
+                }
+                android.util.Log.d(
+                    "RelayNet",
+                    "Topology Control: K=${TopologyController.MAX_DIRECT_NEIGHBORS} cap active; parked $endpointId in standby (pool=${standbyCandidates.size})"
+                )
+                onTopologyStatsChangedCallback?.invoke(getTopologyStats())
+                return
+            }
 
             if (peerDeviceId.isNotEmpty()) {
                 endpointToDeviceId[endpointId] = peerDeviceId
@@ -784,23 +909,13 @@ class MeshNetworkManager(
                 }
             }
 
-            // 1. If already connected to this peer, skip
-            if (connectedPeers.contains(endpointId) || (peerDeviceId.isNotEmpty() && deviceIdToEndpoint.containsKey(peerDeviceId) && connectedPeers.contains(deviceIdToEndpoint[peerDeviceId]))) {
-                return
-            }
-
-            // 2. If already in-flight connecting, skip
-            if (pendingConnectingEndpoints.contains(endpointId)) {
-                return
-            }
-
-            // 3. Collision-free deterministic tie-breaker:
+            // 4. Collision-free deterministic tie-breaker:
             // Node with higher deviceId initiates immediately.
             // Node with lower deviceId waits 400ms to allow simultaneous requests to resolve smoothly.
             if (peerDeviceId.isNotEmpty() && myDeviceId < peerDeviceId) {
                 meshScope.launch {
                     kotlinx.coroutines.delay(400)
-                    if (!connectedPeers.contains(endpointId) && !pendingConnectingEndpoints.contains(endpointId)) {
+                    if (!connectedPeers.contains(endpointId) && !pendingConnectingEndpoints.containsKey(endpointId)) {
                         requestConnectionSafe(endpointId)
                     }
                 }
@@ -811,6 +926,9 @@ class MeshNetworkManager(
 
         override fun onEndpointLost(endpointId: String) {
             pendingConnectingEndpoints.remove(endpointId)
+            if (standbyCandidates.remove(endpointId) != null) {
+                onTopologyStatsChangedCallback?.invoke(getTopologyStats())
+            }
         }
     }
 }

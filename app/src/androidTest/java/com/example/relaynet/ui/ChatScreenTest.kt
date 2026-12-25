@@ -53,7 +53,7 @@ class ChatScreenTest {
         id: String,
         payload: String,
         isMine: Boolean = false,
-        isBroadcast: Boolean = false,
+        isBroadcast: Boolean = true,
         senderName: String = "Alice",
         senderId: String = "peer-A"
     ) = Message(
@@ -66,7 +66,7 @@ class ChatScreenTest {
         ttl = 3,
         isMine = isMine,
         isBroadcast = isBroadcast,
-        deliveryStatus = if (isMine) "SENT" else "RELAYED"
+        deliveryStatus = if (isMine) "SUBMITTED" else "DELIVERED"
     )
 
     private fun launchScreen() {

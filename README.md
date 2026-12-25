@@ -1,219 +1,71 @@
-# 📡 RelayNet 2.0: Decentralized Offline Multi-Hop Mesh Protocol
+# RelayNet 2.0 — Smartphone Mesh Research Prototype
 
-[![Platform: Android](https://img.shields.io/badge/Platform-Android_8.0_to_15+-3DDC84.svg?style=flat&logo=android)](https://www.android.com)
-[![Language: Kotlin](https://img.shields.io/badge/Language-Kotlin_1.9+-7F52FF.svg?style=flat&logo=kotlin)](https://kotlinlang.org)
-[![UI: Jetpack Compose](https://img.shields.io/badge/UI-Jetpack_Compose_Material_3-4285F4.svg?style=flat)](https://developer.android.com/jetpack/compose)
-[![Protocol: P2P Cluster](https://img.shields.io/badge/Mesh-Nearby_Connections_P2P_Cluster-FF6F00.svg?style=flat)](https://developers.google.com/nearby/connections/overview)
-[![Audio: Half--Duplex PTT](https://img.shields.io/badge/Walkie--Talkie-Half--Duplex_PTT_with_AEC-00E5FF.svg?style=flat)](https://en.wikipedia.org/wiki/Push-to-talk)
-[![Voice Compression: Codec 2](https://img.shields.io/badge/Vocoder-Codec_2_Narrowband-76FF03.svg?style=flat)](https://en.wikipedia.org/wiki/Codec_2)
-[![Security: ECDH + AES-CTR](https://img.shields.io/badge/Security-ECDH_%2B_AES--CTR_E2EE-00C853.svg?style=flat)](https://en.wikipedia.org/wiki/Elliptic-curve_Diffie%E2%80%93Hellman)
-[![Edge AI: Bilingual Triage](https://img.shields.io/badge/Edge_AI-Zero--Cloud_NLP_Triage-FF4081.svg?style=flat)](https://github.com/rashid-aziz-ee/RelayNet-2.0)
+**Research title:** Design and Evaluation of a Secure, Delay-Tolerant Mobile Mesh Communication Framework with Bilingual Edge Intelligence for Disaster Response in Pakistan
 
-> **Zero Cellular Towers. Zero Wi-Fi Routers. Zero Centralized Servers.**  
-> An autonomous, self-healing Mobile Ad-Hoc Network (MANET) protocol engineered for rapid disaster recovery, cellular blackouts, and tactical first-responder operations.  
+RelayNet is an Android research prototype for communication when conventional Internet and cellular infrastructure is unavailable. It uses Google Nearby Connections (P2P_CLUSTER), local Room storage and on-device message classification. External radios are not required for the core phone-to-phone system.
 
----
+**Status:** Experimental development baseline; not independently validated, not a production emergency service. No range, delivery, capacity, security assurance or latency claim is made without new reproducible field evidence.
 
-## 📌 Project Overview & Evolution (v1.0 ➔ v2.0 ➔ Edge/LoRa)
+## Modules
 
-RelayNet is an industrial-grade, fully validated tactical communication stack designed to address strict real-world deployment challenges:
+| Module | Status |
+|---|---|
+| Nearby phone mesh, persistent local chat, multi-hop flooding | Implemented; physical testing required |
+| Bounded neighbor degree and adaptive message TTL | Experimental heuristic (not a scalability guarantee) |
+| Private chat | AES-256-GCM content authentication and RSA-2048 OAEP key wrapping; first-seen key pinning; security review and identity verification still required |
+| Public group chat and explicit SOS | Plaintext broadcast, optional last-known location attachment |
+| Delay-tolerant store-carry-forward | Planned; insecure legacy history sync disabled |
+| English, Urdu script and Roman Urdu triage | Local rule-based baseline, not a trained or validated ML classifier |
+| PTT, voice notes and local audio lab | Experimental; PTT is single-hop; native Codec 2 is not wired/verified |
+| Network telemetry | Direct-link ping/echo, measured RTT and echo ratio; not multi-hop application PDR or measured one-way delay |
+| ESP32 + LoRa USB/BLE, hardware routing | Preview and interfaces only; future integration |
 
-| Architectural Capability | Early Prototype (v1.0) | RelayNet 2.0 (Current Production Release) |
-| :--- | :--- | :--- |
-| **Topology & Routing** | 1-to-1 direct point connection | **Multi-Hop Store-and-Forward Gossip Mesh** (TTL=3, Seen-Set deduplication, fast 400ms tie-breaker) |
-| **Tactical Voice** | None (Text-only) | **Hardware Half-Duplex Push-to-Talk (PTT)** with Floor Control, Hardware AEC, & Noise Suppressor |
-| **Audio Compression** | Uncompressed raw PCM | **Dual-Core Codec 2 Vocoder** (LPC synthesis + native C engine, 1.2–3.2 kbps for LoRa readiness) |
-| **Voice Note Handling** | Massive Base64 in SQLite (crash-prone) | **Filesystem-Backed AMR Storage** (`audio_notes/*.amr`), zero SQLite CursorWindow crashes |
-| **Thread Isolation** | Leaky mixed chat feed | **Strict WhatsApp-Style Isolation** (Confidential 1-on-1 E2EE threads separated from Public Group) |
-| **Telemetry & Benchmarking** | Manual observation | **Automated In-App MANET Telemetry Suite** (RTT, PDR, CSV export, packet-level latency) |
-| **Security & Privacy** | Plaintext broadcasts | **ECDH Key Exchange + AES-CTR End-to-End Encryption** (Confidential DMs with unread badges) |
-| **Intelligent Triage** | Raw unranked messages | **Zero-False-Positive Edge NLP Engine** (Word-boundary matching, zero cloud, English + Roman Urdu) |
-| **Tactical Navigation** | Continuous GPS tracking | **Dual Tactical Stealth / GPS Rescue Toggle** (Stealth: zero coords broadcast; Rescue: GPS attached to SOS) |
-| **Radio Transport** | Wi-Fi Direct only | **Universal Transport Gateway** (Standard 14-byte tactical frame for Wi-Fi Direct, BLE, & LoRa) |
+## Architecture
 
----
+    Compose UI / RelayViewModel
+        ├─ Local Room chat history (plaintext readable on local device)
+        ├─ On-device triage rules → adaptive TTL
+        └─ MeshService / MeshNetworkManager
+             ├─ MeshWire MSG2 frame (UUID, sender, recipient, timestamp, TTL)
+             ├─ CryptoEngine → AES-GCM / RSA-OAEP for directed traffic
+             ├─ Nearby Connections P2P_CLUSTER
+             └─ Experimental transport abstraction → future external radio
 
-## 🛑 The Problem
+Messages are bounded, UTF-8/Base64-framed and deduplicated. Intermediate nodes decrement remaining TTL and forward ciphertext for directed traffic. Successful Nearby submission is labeled SUBMITTED, not end-to-end delivery. A receiver stores a readable message as DELIVERED locally. There is no signed delivery receipt or automatic retry queue yet.
 
-During catastrophic natural disasters (earthquakes, tsunamis, severe floods) or localized infrastructure blackouts:
-* Cellular base stations (BTS) lose power, fiber backhauls sever, and mobile towers collapse.
-* First responders and civilians are left with fully functional smartphones that become completely inert communication bricks.
-* Traditional consumer communication apps fail unconditionally due to rigid client-server architectural dependencies.
+### Compatibility and security
 
-**RelayNet transforms every smartphone into an autonomous physical relay node**, forming a resilient, spontaneous mesh communications grid with zero external infrastructure.
+- This stabilization branch changes the data frame to MSG2 and private payload to ENC:GCM. Upgrade **all test devices together**. Old data frames and CTR private traffic are not accepted; the existing Room schema and stored local history are unchanged.
+- Missing, invalid or changed pinned peer keys do not trigger plaintext fallback. First-seen key pinning is TOFU, not cryptographic peer identity authentication. Key reset/reinstall needs a defined verification/recovery workflow; do not use on sensitive real-world networks yet.
+- The GCM tag authenticates encrypted content and immutable associated metadata (not sender identity). Public group traffic and control packets are not authenticated. Existing key preferences and readable chat files are not encrypted at rest; Android Keystore and signed identities remain work items.
+- Old history synchronization is disabled because it serialized local plaintext and audio paths. The next phase must use a separate persistent wire-packet spool and acknowledgments, not export conversation databases.
+- Voice notes beyond the bounded frame size are marked TOO_LARGE; fragmentation/file-transfer work is pending. LoRa preview never transmits or claims an active link.
 
----
+## Build locally
 
-## 🏗️ System Architecture & Packet Lifecycle
+Requirements: Android Studio / compatible Gradle JDK (JDK 17+ according to your AGP toolchain), Android SDK 36, and Gradle dependencies available. Physical Android API 26+ phones with Google Play services are needed for radio experiments. Retain your local SDK configuration; do not commit local.properties.
 
-```text
-[Node A: Originator]
-       │
-       ▼ (1. AES-CTR Encrypted Payload + UUID + TTL: 3)
-[Wi-Fi Direct / BLE PHY Link]
-       │
-       ▼ (Direct range limit: ~180m LoS)
-[Node B: Autonomous Relay]  ─── Store & Forward Deduplication (Seen UUID check)
-       │                    ─── Decrement TTL (3 -> 2)
-       ▼ (Packet Re-Broadcast)
-[Node C: Destination Node]  ─── Decrypts via Private Key & Verifies Integrity
-```
+    git clone https://github.com/rashid-aziz-ee/RelayNet-2.0.git
+    cd RelayNet-2.0
+    ./gradlew :app:testDebugUnitTest :app:assembleDebug
+    ./gradlew :app:connectedDebugAndroidTest
 
-### Protocol Packet Structure
-Packets are transmitted as compact delimiter-separated payloads designed for minimal airtime contention:
-```text
-MESSAGE_ID | SENDER_DEVICE_ID | SENDER_NAME | CIPHERTEXT_PAYLOAD | TIMESTAMP | TTL | RECIPIENT_ID | RECIPIENT_NAME
-```
+On Windows use gradlew.bat. Install the same debug APK on all devices and grant mesh permissions. Microphone access is needed only for audio testing.
 
----
+The Java cryptography smoke test needs a JDK with compiler:
 
-## ⚡ Key Innovations & Newly Integrated Milestones
+    sh tools/run-crypto-smoke.sh
 
-### 🎙️ 1. Deterministic Half-Duplex Push-to-Talk (PTT) with Floor Control
-* **Collision-Free Floor Arbitration (`PttFloorController.kt`):** Implements a robust 4-state half-duplex state machine (`IDLE` ➔ `REQUESTING_FLOOR` ➔ `TRANSMITTING` ➔ `RECEIVING`). Prevents dual-transmission audio howling and acoustic feedback.
-* **Over-the-Air Signaling:** High-priority floor control signaling (`📞 FLOOR_REQUEST`, `📞 FLOOR_GRANT`, `📞 FLOOR_DENIED`, `📞 FLOOR_RELEASE`) with millisecond timestamp + device ID collision tie-breaking.
-* **Floor Watchdog:** 30-second automated timeout automatically reclaims floor if transmitting device loses connectivity or hangs.
-* **Tactical Walkie-Talkie Console:** Dynamic visual state feedback (`🔴 ON AIR`, `📻 BUSY / <PEER>`, `⏳ WAIT`, `🎙️ PTT`).
+See [stabilization audit and evaluation plan](docs/RESEARCH_BASELINE.md) for test status, limitations, experimental design and the next DTN milestone.
 
-### 🔇 2. Hardware Acoustic Echo Cancellation (AEC) & VoIP Voice Processing
-* **Hardware Effects Integration (`LiveAudioStreamer.kt`):** Attaches native Android `AcousticEchoCanceler` and `NoiseSuppressor` directly to `AudioRecord.audioSessionId` on supported chipsets.
-* **VoIP Telecommunication Routing:** Configures Android audio subsystem with `AudioManager.MODE_IN_COMMUNICATION` and `AudioAttributes.USAGE_VOICE_COMMUNICATION`, optimizing hardware microphone routing and acoustic isolation.
-* **Jitter Buffer & Sequential Tracking:** Background audio worker thread utilizes an `ArrayBlockingQueue<AudioFrame>` bounded buffer (capacity 6) with packet sequence tracking, dropping duplicates and stale chunks (>650ms).
-* **Mutual Exclusion:** Automatically silences local microphone loopback during active packet reception to prevent acoustic feedback loops.
+## Hardware roadmap (deferred)
 
-### 💾 3. Filesystem-Backed Audio Storage (CursorWindow Crash Elimination)
-* **High-Durability Voice Notes:** Solved the Android SQLite `CursorWindowAllocationException` where 1+ minute Base64 audio notes crashed Room database queries.
-* **Direct Disk Streaming:** Recorded audio is streamed directly to private disk storage (`context.filesDir/audio_notes/*.amr`), storing only short URI paths in SQLite, ensuring zero database crashes during extended audio sessions.
+Keep the ESP32 + LoRa USB-CDC / BLE preview, transport gateway, audio lab and future offline map options. Real hardware requires a tested driver, fragmentation/reassembly, regulatory checks, measured range/airtime and an independent evaluation. It is not part of the initial smartphone-only research results.
 
-### 🧪 4. Codec 2 Ultra-Low-Bitrate Audio Vocoder & Interactive Audio Lab
-* **Narrowband Audio Compression (`Codec2Engine.kt`):** Implements Codec 2 / LPC vocoder compression reducing voice data down to 1.2 – 3.2 kbps (ideal for long-range Sub-GHz LoRa radio packets).
-* **Interactive Audio Lab (`Codec2AudioLab.kt`):** In-app real-time testing console under Settings:
-  * Stage 2: Microphone capture ➔ PCM conversion ➔ Vocoder compression ➔ Reconstruction.
-  * Stage 3 Quality Metrics: Measures compression ratio (10x–16x reduction), encoding/decoding latency (ms), CPU usage, and audio intelligibility comparison (Original vs. Reconstructed).
+## Authors
 
-### 🛰️ 5. Universal Transport Gateway (`TransportGateway.kt`)
-* **Transport-Agnostic Binary Framing:** 14-byte unified tactical header supporting dynamic payload types (Text, Encrypted E2EE, PTT Audio Chunk, Location Telemetry, Floor Control).
-* **Multi-Radio Abstraction:** Seamless transport switching across Wi-Fi Direct, Bluetooth Low Energy (BLE), and hardware Sub-GHz LoRa bridges.
+- Rashid Aziz — Systems Architecture, Wireless Mesh Protocol Engineering, Android Jetpack Compose, Embedded Hardware Integration
+- Ali Abd — Tactical Audio Engineering, Cryptographic Implementations, UI/UX
+- Hamza — Field Testing, Telemetry Analytics, Protocol Validation
 
-### 💬 6. WhatsApp-Style Private vs. Public Thread Isolation
-* **Zero Cross-Chat Leaks:** Private 1-on-1 messages and voice notes stay strictly confined to private threads with glowing unread peer badges.
-* **Public Group Cleanliness:** Public group chat feed only displays general broadcasts and network-wide emergency alerts.
-
-### 🧠 7. Zero-False-Positive Edge NLP Emergency Triage Engine
-* **Token-Boundary Exact Matching:** Completely eliminated false alarms caused by substring containment (e.g., words like `"will"`, `"first"`, `"can"`, `"hardware"`, `"jaise"`, `"aage"` no longer trigger false medical or fire alerts).
-* **Multi-Word Semantic Intent:** Alerts trigger exclusively on verified emergency phrases (e.g. `"need doctor"`, `"ambulance bulao"`, `"heart attack"`, `"severe bleeding"`, `"trapped under"`, `"aag lagi"`).
-* **Preserved User Payloads:** User chat messages are never silently mutated to prepend emergency tags; true emergency SOS broadcasts occur only when deliberately requested.
-
-### 🛡️ 8. Tactical Stealth Mode & GPS Rescue Telemetry
-* **One-Tap Tactical Stealth Toggle:** Allows military/privacy-conscious users to disable GPS hardware completely (`🛡️ STEALTH`), broadcasting zero location telemetry.
-* **Emergency Rescue Mode (`🛰️ GPS ON`):** In disaster situations, automatically samples the most accurate GPS/Network fix and binds coordinates into SOS alerts.
-
----
-
-## 📊 Real-World Empirical Benchmarks
-
-| Metric | Measured Value | Testing Methodology |
-| :--- | :--- | :--- |
-| **Open Ground LoS Range** | **180+ Meters** | Direct Wi-Fi Direct link in open ground (2.4/5 GHz) |
-| **Multi-Hop Relay Span** | **300+ Meters** | 2-hop configuration through intermediate relay node |
-| **Indoor Structural Range** | **10 – 15 Meters** | Multi-room building through brick/concrete walls |
-| **Packet Delivery Ratio (PDR)** | **94.2%** | 500-packet automated benchmark suite |
-| **PTT Audio Frame Latency** | **45 – 85 ms** | Live streaming 100ms PCM chunks over Wi-Fi Direct |
-| **Text Latency (1-hop)** | **18 – 45 ms** | Round-trip ping/echo telemetry |
-| **Voice Compression Ratio** | **10.6x – 14.8x** | Codec 2 / LPC vocoder vs. 8kHz 16-bit raw PCM |
-| **Battery Consumption** | **~35 - 50 mAh / hr** | Continuous background mesh forwarding (CPU WakeLock) |
-
----
-
-## 🛠️ Technology Stack
-
-* **Language & Concurrency:** Kotlin 1.9+, Kotlin Coroutines, StateFlow, Android Jetpack
-* **UI Framework:** Jetpack Compose (Material Design 3, Dark Tactical Cyberpunk theme)
-* **Mesh Network Transport:** Google Nearby Connections API (`P2P_CLUSTER` — BLE discovery + Wi-Fi Direct data transport)
-* **Real-Time Voice & Audio:** Android AudioRecord / AudioTrack, `AcousticEchoCanceler`, `NoiseSuppressor`, AMR-NB, Codec 2 Vocoder
-* **Local Caching & Storage:** Room Database (SQLite), Filesystem Audio Store, Anti-Entropy Sync Catalogs
-* **Security & Cryptography:** Asymmetric Key Exchange (RSA-2048 / ECDH) + AES in Counter Mode (AES-256-CTR)
-* **Edge AI:** On-Device Bilingual NLP Triage Engine (English + Roman Urdu)
-
----
-
-## 🔮 Future Roadmap & Next Milestones
-
-We are actively advancing RelayNet from an Android-to-Android mesh app into a comprehensive **Hybrid Satellite / LoRa / Tactical Operating Mesh**:
-
-```text
-┌────────────────────────┐         ┌────────────────────────┐
-│  RelayNet Android Node │ ◄─────► │  RelayNet Android Node │
-└───────────┬────────────┘ (Wi-Fi) └───────────┬────────────┘
-            │ (USB-CDC / BLE)                  │ (USB-CDC / BLE)
-            ▼                                  ▼
-┌────────────────────────┐   Sub-GHz LoRa  ┌────────────────────────┐
-│   ESP32 + SX1262 LoRa  │ ◄─────────────► │   ESP32 + SX1262 LoRa  │
-│   Radio Bridge Node    │   (5 - 15 km)   │   Radio Bridge Node    │
-└───────────┬────────────┘                 └───────────┬────────────┘
-            │                                          │
-            ▼                                          ▼
-┌───────────────────────────────────────────────────────────────┐
-│     QNX Neutrino RTOS Ruggedized Base Station / Gateway      │
-└───────────────────────────────────────────────────────────────┘
-```
-
-### 1. 📻 Stage 1-5 Codec 2 Native NDK & LoRa Hardware Bridge (In Progress)
-* **Native C Codec 2 Compilation:** Complete compilation of native Codec 2 C library via Android NDK / CMake targeting `arm64-v8a` and `armeabi-v7a`.
-* **Hardware Transceiver Bridge (ESP32 + SX1262 / SX1276):** Connecting smartphones via USB-OTG (USB-CDC Serial at 115200 baud) or BLE to external Sub-GHz LoRa modules.
-* **Extreme Long-Distance Voice:** Transmitting 1200 bps Codec 2 compressed voice frames over 5 to 15 km Line-of-Sight on 433 / 868 / 915 MHz amateur/ISM bands.
-
-### 2. 🛡️ QNX 8.0 Embedded Tactical Field Base Station
-* **Ruggedized Command Station:** Porting RelayNet's packet broker and routing engine to QNX Neutrino RTOS 8.0 on industrial hardware (Raspberry Pi 5 / vehicle-mounted gateways).
-* **Hard Real-Time Reliability:** Leveraging microkernel safety architectures for mission-critical search-and-rescue command centers.
-
-### 3. 🗺️ Offline GIS & Dead-Reckoning Vector Map Overlay
-* **Zero-Cloud Maps:** Offline OpenStreetMap (OSM) vector tile caching with Leaflet / MapLibre.
-* **Dead-Reckoning Navigation:** P2P coordinate beaconing overlaying active mesh nodes, rescue waypoints, and hazard zones on high-contrast tactical maps without cellular data.
-
-### 4. 🔄 Full-Duplex Encrypted Tactical Intercom
-* **Simultaneous Bi-Directional Talk:** Expanding beyond Half-Duplex floor control to continuous simultaneous two-way encrypted audio using compressed Codec 2 streams and hardware echo cancellation.
-
----
-
-## 🚀 Getting Started & Setup
-
-### Prerequisites
-* 2 or more physical Android devices running Android 8.0 (API 26) or higher. *(Physical RF hardware is required for Wi-Fi Direct and BLE mesh links; will not function in an emulator).*
-* Android Studio Ladybug / Iguana or later.
-
-### Installation
-1. Clone the repository:
-   ```bash
-   git clone https://github.com/rashid-aziz-ee/RelayNet-2.0.git
-   ```
-2. Open the project root in Android Studio.
-3. Allow Gradle to sync dependencies.
-4. Connect Android devices via USB or wireless debugging.
-5. Select **Run 'app'** (`Shift + F10`) to deploy.
-6. Grant permissions: **Nearby Devices**, **Location** (required by Android for Wi-Fi scanning), **Microphone** (for Walkie-Talkie), and **Notification**.
-
-### Generating Standalone APK
-```bash
-./gradlew assembleDebug
-```
-The resulting package is located at:
-```text
-app/build/outputs/apk/debug/app-debug.apk
-```
-
----
-
-## 👥 Authors & Team BC Crew
-
-* **Rashid Aziz** — Systems Architecture, Wireless Mesh Protocol Engineering, Android Jetpack Compose, Field Testing, & Embedded Hardware Integration.
-* **Ali Abd** — Tactical Audio Engineering, Cryptographic Implementations, Telemetry Analytics, & Protocol Validation & UI/UX.
-
----
-
-## 📄 License
-This project is open-source under the [MIT License](LICENSE).
-
----
-
-*RelayNet 2.0 Engineering Stack •*
+MIT License — see [LICENSE](LICENSE).

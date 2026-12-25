@@ -71,7 +71,8 @@ fun PttVoiceTab(
     onCancelRecord: () -> Unit
 ) {
     var isLoraModePreferred by remember { mutableStateOf(false) }
-    val wifiAvailable = peers.isNotEmpty()
+    val topologyStats by viewModel.topologyStats.collectAsState()
+    val wifiAvailable = topologyStats.directNeighborCount > 0
 
     val pttTargetId by viewModel.pttTargetId.collectAsState()
     val pttTargetName by viewModel.pttTargetName.collectAsState()
@@ -81,17 +82,16 @@ fun PttVoiceTab(
     val currentFloorHolder by viewModel.currentFloorHolder.collectAsState()
     val scrollState = rememberScrollState()
 
-    // Determine active radio mode
-    val activeModeName = if (wifiAvailable && !isLoraModePreferred) {
-        "🟢 Wi-Fi Direct High-Fidelity PTT"
-    } else {
-        "🔵 LoRa Long-Range Mesh PTT (Codec 2)"
+    // Hardware preview does not change the active radio transport.
+    val activeModeName = when {
+        isLoraModePreferred -> "LoRa hardware preview — future"
+        wifiAvailable -> "Phone mesh PTT — experimental"
+        else -> "Phone mesh — no direct peers"
     }
-
-    val activeModeDesc = if (wifiAvailable && !isLoraModePreferred) {
-        "Sub-100ms tactical audio via AMR-NB (1.5 KB/sec). Line-of-sight range up to 180m."
+    val activeModeDesc = if (isLoraModePreferred) {
+        "ESP32 / LoRa USB and BLE are planned. No RF transmission or automatic failover is available."
     } else {
-        "Compressed Sub-GHz radio mesh via Codec 2 (1,200 bps). Long-range penetration 1km - 50km."
+        "Nearby Connections phone-to-phone audio. Real-time voice is single-hop; latency and range require device tests."
     }
 
     // Pulse animation for PTT button
@@ -150,7 +150,7 @@ fun PttVoiceTab(
                         border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.3f))
                     ) {
                         Text(
-                            text = if (isLoraModePreferred) "WI-FI" else "FORCE LORA",
+                            text = if (isLoraModePreferred) "PHONE MESH" else "LORA PREVIEW",
                             fontSize = 9.sp,
                             fontWeight = FontWeight.Bold,
                             color = MaterialTheme.colorScheme.onSurface,
@@ -174,7 +174,7 @@ fun PttVoiceTab(
                 if (!wifiAvailable && !isLoraModePreferred) {
                     Spacer(modifier = Modifier.height(4.dp))
                     Text(
-                        text = "⚠️ Wi-Fi peers out of range. Fallback to LoRa Codec 2 auto-enabled.",
+                        text = "No direct phone peers. LoRa failover is not implemented.",
                         style = MaterialTheme.typography.labelSmall.copy(
                             color = Color(0xFFFFB74D),
                             fontWeight = FontWeight.Bold,
@@ -521,7 +521,7 @@ fun PttVoiceTab(
                         Text(text = "🔬", fontSize = 16.sp)
                         Spacer(modifier = Modifier.width(6.dp))
                         Text(
-                            text = "CODEC 2 AUDIO LAB & QUALITY (STAGE 2 & 3)",
+                            text = "EXPERIMENTAL AUDIO / CODEC 2 LAB",
                             style = MaterialTheme.typography.labelMedium.copy(
                                 fontWeight = FontWeight.Black,
                                 fontSize = 11.sp,
@@ -547,7 +547,7 @@ fun PttVoiceTab(
 
                 Spacer(modifier = Modifier.height(6.dp))
                 Text(
-                    text = "Offline voice test: Record 8kHz PCM, compress into 1200 bps Codec 2 binary frames, decompress back, and compare speech intelligibility without internet or LoRa hardware.",
+                    text = "Offline voice experiment: record 8 kHz PCM, compress and reconstruct locally. The managed experimental vocoder is not a verified Codec 2 implementation.",
                     style = MaterialTheme.typography.bodySmall.copy(
                         fontSize = 10.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.85f),
@@ -654,11 +654,11 @@ fun PttVoiceTab(
                                 modifier = Modifier.fillMaxWidth()
                             ) {
                                 Text(
-                                    text = "Codec 2 Compressed:",
+                                    text = "Experimental compression:",
                                     style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp, color = MaterialTheme.colorScheme.primary)
                                 )
                                 Text(
-                                    text = "${codec2Metrics.compressedSizeBytes} Bytes (1.2 kbps)",
+                                    text = "${codec2Metrics.compressedSizeBytes} Bytes",
                                     style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace, color = MaterialTheme.colorScheme.primary)
                                 )
                             }
@@ -725,7 +725,7 @@ fun PttVoiceTab(
                             modifier = Modifier.weight(1f)
                         ) {
                             Text(
-                                text = "▶ Codec 2 (1.2k)",
+                                text = "▶ Reconstructed",
                                 style = MaterialTheme.typography.labelSmall.copy(
                                     fontWeight = FontWeight.Black,
                                     fontSize = 10.sp
@@ -951,6 +951,8 @@ fun NetworkRadarTab(
     viewModel: RelayViewModel,
     peers: Map<String, String>
 ) {
+    val topologyStats by viewModel.topologyStats.collectAsState()
+
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 80.dp),
@@ -965,7 +967,7 @@ fun NetworkRadarTab(
             ) {
                 Column(modifier = Modifier.padding(14.dp)) {
                     Text(
-                        text = "MESH TOPOLOGY OVERVIEW",
+                        text = "MESH TOPOLOGY & SCALING OVERVIEW",
                         style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Black, color = MaterialTheme.colorScheme.primary, letterSpacing = 1.sp)
                     )
                     Spacer(modifier = Modifier.height(8.dp))
@@ -974,17 +976,46 @@ fun NetworkRadarTab(
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Column {
-                            Text("ACTIVE NODES", fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text("REACHABLE NODES", fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             Text("${peers.size}", fontSize = 20.sp, fontWeight = FontWeight.Black, color = MaterialTheme.colorScheme.onSurface)
                         }
                         Column {
-                            Text("ROUTING PROTOCOL", fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            Text("P2P Cluster (MANET)", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
+                            Text("DIRECT CAP (K)", fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text(
+                                "${topologyStats.directNeighborCount}/${topologyStats.maxNeighborCap}",
+                                fontSize = 16.sp,
+                                fontWeight = FontWeight.Black,
+                                color = MaterialTheme.colorScheme.primary
+                            )
                         }
                         Column {
-                            Text("SECURITY", fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            Text("E2EE AES-256", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = Color(0xFF00E676))
+                            Text("ADAPTIVE TTL", fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text(
+                                "${topologyStats.activeBaseTtl} HOPS",
+                                fontSize = 16.sp,
+                                fontWeight = FontWeight.Black,
+                                color = Color(0xFF00E676)
+                            )
                         }
+                    }
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Row(
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = "MODE: ${topologyStats.mode.label}",
+                            fontSize = 10.sp,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        Text(
+                            text = "STANDBY: ${topologyStats.standbyCandidatesCount} | RELAYED: ${topologyStats.relayedNeighborCount}",
+                            fontSize = 10.sp,
+                            fontFamily = FontFamily.Monospace,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
                     }
                 }
             }
@@ -1218,9 +1249,9 @@ fun DeviceSettingsTab(
             modifier = Modifier.fillMaxWidth()
         ) {
             Column(modifier = Modifier.padding(14.dp)) {
-                Text("• Wi-Fi Direct: Active (P2P Cluster)", fontSize = 11.sp)
-                Text("• Bluetooth Low Energy: Active (Background Scanning)", fontSize = 11.sp)
-                Text("• Sub-GHz LoRa Bridge: USB-CDC Ready (Baud 115200)", fontSize = 11.sp, color = Color(0xFF64B5F6))
+                Text("• Phone mesh: Nearby Connections (P2P Cluster)", fontSize = 11.sp)
+                Text("• Bluetooth / Wi-Fi: selected by Nearby; no hardware dependency", fontSize = 11.sp)
+                Text("• ESP32 + LoRa (USB-CDC / BLE): planned, not connected", fontSize = 11.sp, color = Color(0xFF64B5F6))
             }
         }
 

@@ -8,6 +8,7 @@ import com.example.relaynet.data.Message
 import com.example.relaynet.data.MessageDao
 import com.example.relaynet.data.CryptoEngine
 import com.example.relaynet.mesh.MeshBridge
+import com.example.relaynet.mesh.TopologyStats
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -29,7 +30,8 @@ class RelayViewModel(
     val myDeviceId: String,
     val myName: String,
     private val cryptoEngine: CryptoEngine? = null,
-    private val appContext: android.content.Context? = null
+    private val appContext: android.content.Context? = null,
+    private val ioDispatcher: kotlinx.coroutines.CoroutineDispatcher = kotlinx.coroutines.Dispatchers.IO
 ) : ViewModel(), MeshBridge {
 
     val messages: StateFlow<List<Message>> = messageDao.getAllMessages()
@@ -41,6 +43,13 @@ class RelayViewModel(
 
     private val _connectedPeers = MutableStateFlow<Map<String, String>>(emptyMap())
     val connectedPeers: StateFlow<Map<String, String>> = _connectedPeers.asStateFlow()
+
+    private val _topologyStats = MutableStateFlow(TopologyStats())
+    val topologyStats: StateFlow<TopologyStats> = _topologyStats.asStateFlow()
+
+    fun onTopologyStatsChanged(stats: TopologyStats) {
+        _topologyStats.value = stats
+    }
 
     // Targeted / Private directed recipient states (for Chat)
     private val _selectedRecipientId = MutableStateFlow("")
@@ -253,7 +262,7 @@ class RelayViewModel(
             "STEALTH: NO COORDS"
         }
         val payload = "$pTag SOS ($locPart) — EMERGENCY BROADCAST FROM $myName!"
-        onSendMessage(payload)
+        sendChatMessage(payload, forceBroadcast = true)
     }
 
     // NEW: Benchmark Telemetry Manager hook
@@ -276,6 +285,8 @@ class RelayViewModel(
     // Networking person will hook into this lambda in MainActivity
     var sendLambda: ((String) -> Unit)? = null
     var sendLambdaWithId: ((text: String, messageId: String) -> Unit)? = null
+    // Chat and voice-note routing is captured before the coroutine starts.
+    var sendChatRequest: ((String, String, String, String) -> Unit)? = null
     var refreshLambda: (() -> Unit)? = null
 
     fun refreshMesh() {
@@ -306,18 +317,14 @@ class RelayViewModel(
             ttl = 3,
             isMine = true,
             isBroadcast = isBroadcast,
-            deliveryStatus = "SENT",
+            deliveryStatus = "SENDING",
             recipientId = recipientId,
             recipientName = recipientName
         )
 
-        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+        viewModelScope.launch(ioDispatcher) {
             messageDao.insert(message)
-            if (sendLambdaWithId != null) {
-                sendLambdaWithId?.invoke(networkPayload, messageId)
-            } else {
-                sendLambda?.invoke(networkPayload)
-            }
+            submitStoredMessage(networkPayload, messageId, recipientId, recipientName)
         }
     }
 
@@ -347,7 +354,7 @@ class RelayViewModel(
     }
 
     override fun onMessageReceived(envelope: MessageEnvelope) {
-        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+        viewModelScope.launch(ioDispatcher) {
             val isMine = envelope.senderId == myDeviceId
 
             // 0. Intercept Half-Duplex Floor Control Handshake Packets
@@ -474,6 +481,7 @@ class RelayViewModel(
             // A message is a broadcast/group message ONLY if recipientId is empty/blank/null
             val isDirected = envelope.recipientId.isNotBlank() && envelope.recipientId != "null"
             val isBroadcast = !isDirected
+            if (isDirected && envelope.recipientId != myDeviceId && !isMine) return@launch
 
             // A message is private directed to me if recipient matches myDeviceId or myName
             val isPrivateDirectedToMe = !isMine && isDirected && (envelope.recipientId == myDeviceId || envelope.recipientId == myName)
@@ -525,7 +533,7 @@ class RelayViewModel(
             val existing = messageDao.getMessageById(envelope.messageId)
             if (existing != null) {
                 // If existing message was stored as ciphertext, update it with decrypted plaintext!
-                if (existing.payload.startsWith("ENC:CTR:") && !envelope.payload.startsWith("ENC:CTR:")) {
+                if (existing.deliveryStatus == "RELAYED" && envelope.isE2EE && isPrivateDirectedToMe) {
                     messageDao.insert(
                         existing.copy(
                             payload = payloadToStore,
@@ -537,7 +545,8 @@ class RelayViewModel(
                 return@launch
             }
 
-            val hopCount = maxOf(0, 3 - envelope.ttl)
+            if (messageDao.existsById(envelope.messageId)) return@launch
+            val hopCount = if (isMine) 0 else maxOf(1, envelope.initialTtl - envelope.ttl + 1)
 
             val message = Message(
                 messageId = envelope.messageId,
@@ -557,57 +566,47 @@ class RelayViewModel(
         }
     }
 
-    override fun onSendMessage(text: String) {
-        val isPrivate = _selectedRecipientId.value.isNotBlank()
-        val recipientId = if (isPrivate) _selectedRecipientId.value.trim() else ""
-        val recipientName = if (isPrivate) _selectedRecipientName.value.trim() else ""
+    override fun onSendMessage(text: String) = sendChatMessage(text)
 
-        // Preserve user's exact text for transmission (no automatic text mutation)
-        val effectiveText = text
-
+    private fun sendChatMessage(text: String, forceBroadcast: Boolean = false) {
+        if (text.isBlank()) return
         val messageId = UUID.randomUUID().toString()
-        val isPttTransient = effectiveText.startsWith("📞") || effectiveText.startsWith("🎤 PTT_DIRECT_VOICE:") || effectiveText.startsWith("🎤 STREAM_") || effectiveText.startsWith("🎤 PTT_STREAM")
-        val isBroadcast = !isPrivate
-        val timestamp = System.currentTimeMillis()
-
-        // 1. Store locally immediately as SENDING (skip transient PTT signaling)
+        val transient = text.startsWith("📞") || text.startsWith("🎤 PTT_DIRECT_VOICE:") ||
+            text.startsWith("🎤 STREAM_") || text.startsWith("🎤 PTT_STREAM")
+        if (transient) {
+            sendLambdaWithId?.invoke(text, messageId) ?: sendLambda?.invoke(text)
+            return
+        }
+        val recipientId = if (forceBroadcast) "" else _selectedRecipientId.value.trim()
+        val recipientName = if (recipientId.isEmpty()) "" else _selectedRecipientName.value.trim()
         val message = Message(
-            messageId = messageId,
-            senderId = myDeviceId,
-            senderName = myName,
-            originTimestamp = timestamp,
-            payload = effectiveText, // Plain text saved locally for the sender
-            hopCount = 0,
-            ttl = 3,
-            isMine = true,
-            isBroadcast = isBroadcast,
-            deliveryStatus = "SENDING",
-            recipientId = recipientId,
-            recipientName = recipientName
+            messageId = messageId, senderId = myDeviceId, senderName = myName,
+            originTimestamp = System.currentTimeMillis(), payload = text, hopCount = 0, ttl = 3,
+            isMine = true, isBroadcast = recipientId.isEmpty(), deliveryStatus = "SENDING",
+            recipientId = recipientId, recipientName = recipientName
         )
+        viewModelScope.launch(ioDispatcher) {
+            messageDao.insert(message)
+            submitStoredMessage(text, messageId, recipientId, recipientName)
+        }
+    }
 
-        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
-            if (!isPttTransient) {
-                messageDao.insert(message)
+    private fun submitStoredMessage(text: String, id: String, recipient: String, name: String) {
+        try {
+            val submit = sendChatRequest
+            if (submit != null) {
+                submit(text, id, recipient, name)
+                // The mesh manager updates the persisted status after a real Nearby submission.
+            } else {
+                val legacy = sendLambdaWithId
+                // Legacy/test hooks do not expose transport results. Never fall back for private content.
+                if (recipient.isEmpty()) {
+                    if (legacy != null) legacy(text, id) else sendLambda?.invoke(text)
+                }
+                messageDao.updateOutgoingStatus(id, "NOT_SENT", 3)
             }
-
-            // 2. Broadcast via network
-            try {
-                if (sendLambdaWithId != null) {
-                    sendLambdaWithId?.invoke(effectiveText, messageId)
-                } else {
-                    sendLambda?.invoke(effectiveText)
-                }
-                // 3. Mark as SENT once sent to broadcast lambda
-                if (!isPttTransient) {
-                    messageDao.insert(message.copy(deliveryStatus = "SENT"))
-                }
-            } catch (e: Exception) {
-                // If it fails, in offline mesh we assume SENT or at least processed for local broadcast
-                if (!isPttTransient) {
-                    messageDao.insert(message.copy(deliveryStatus = "SENT"))
-                }
-            }
+        } catch (_: Exception) {
+            messageDao.updateOutgoingStatus(id, "NOT_SENT", 3)
         }
     }
 
@@ -628,7 +627,7 @@ class RelayViewModel(
 
     // NEW: delete a single message (e.g. long-press a bubble in ChatScreen)
     fun deleteMessage(messageId: String) {
-        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+        viewModelScope.launch(ioDispatcher) {
             messageDao.deleteById(messageId)
         }
     }
@@ -636,7 +635,7 @@ class RelayViewModel(
     // Clear messages for the currently open thread (Group or Private peer)
     fun clearCurrentChat() {
         val recipient = _selectedRecipientId.value
-        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+        viewModelScope.launch(ioDispatcher) {
             if (recipient.isEmpty()) {
                 messageDao.deleteGroupMessages()
             } else {
@@ -647,21 +646,21 @@ class RelayViewModel(
 
     // Clear public group chat messages
     fun clearGroupChat() {
-        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+        viewModelScope.launch(ioDispatcher) {
             messageDao.deleteGroupMessages()
         }
     }
 
     // Clear private 1-on-1 messages with a specific peer
     fun clearPeerChat(peerId: String) {
-        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+        viewModelScope.launch(ioDispatcher) {
             messageDao.deleteConversationWithPeer(peerId)
         }
     }
 
     // Clear the entire local chat database
     fun clearAllMessages() {
-        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+        viewModelScope.launch(ioDispatcher) {
             messageDao.deleteAll()
         }
     }

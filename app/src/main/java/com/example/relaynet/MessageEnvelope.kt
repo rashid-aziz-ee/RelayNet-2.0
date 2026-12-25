@@ -8,7 +8,8 @@ data class MessageEnvelope(
     val senderName: String,     // User ka naam (e.g., "Phone A")
     val payload: String,        // Asli text / voice message
     val timestamp: Long = System.currentTimeMillis(),
-    val ttl: Int = 3,           // Max 3 hops tak aage ja sakta hai
+    val ttl: Int = 3,           // Dynamic adaptive TTL remaining
     val recipientId: String = "",
-    val isE2EE: Boolean = false
+    val isE2EE: Boolean = false,
+    val initialTtl: Int = 3     // Original TTL at originator for accurate hopCount math
 )

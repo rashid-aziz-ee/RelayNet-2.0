@@ -107,44 +107,20 @@ fun ChatScreen(viewModel: RelayViewModel) {
     // WhatsApp-Style Thread Separation:
     // When selectedRecipientId is empty -> SHOW ONLY PUBLIC GROUP CHAT
     // When selectedRecipientId is set -> SHOW ONLY 1-ON-1 CHAT WITH THAT SPECIFIC PEER
-    val visibleMessages = remember(messages, selectedRecipientId, selectedRecipientName) {
+    val visibleMessages = remember(messages, selectedRecipientId) {
         messages.filter { message ->
-            // Never show intermediate encrypted ciphertext blobs on screen
-            if (message.payload.startsWith("ENC:CTR:") && !message.isMine) {
-                return@filter false
-            }
-
-            // Do NOT clutter chat feed with internal Walkie-Talkie call signaling or direct live audio
-            if (message.payload.startsWith("📞 PTT_CALL_") || message.payload.startsWith("🎤 PTT_DIRECT_VOICE:")) {
-                return@filter false
-            }
-
-            val isGlobalSos = message.payload.contains("EMERGENCY BROADCAST")
-
+            val ciphertext = message.payload.startsWith("ENC:CTR:") || message.payload.startsWith("ENC:GCM:")
+            if ((!message.isMine && ciphertext) || message.deliveryStatus == "RELAYED") return@filter false
+            if (message.payload.startsWith("📞") || message.payload.startsWith("🎤 PTT_DIRECT_VOICE:") ||
+                message.payload.startsWith("🎤 PTT_STREAM") || message.payload.startsWith("🎤 STREAM_")) return@filter false
             if (selectedRecipientId.isEmpty()) {
-                // PUBLIC GROUP CHAT:
-                // Only show messages with empty recipient (broadcast/group) or emergency SOS broadcasts
-                message.recipientId.isEmpty() || isGlobalSos
+                message.isBroadcast && message.recipientId.isEmpty()
             } else {
-                // 1-ON-1 PRIVATE CHAT with selected peer:
-                // Strictly messages exchanged between me and this specific peer (NEVER general group messages!)
-                val cleanSelectedName = selectedRecipientName.substringBefore(" (via").trim()
-                !isGlobalSos && message.recipientId.isNotEmpty() && (
-                    (message.isMine && (
-                        message.recipientId == selectedRecipientId ||
-                        (cleanSelectedName.isNotEmpty() && (
-                            message.recipientName.equals(cleanSelectedName, ignoreCase = true) ||
-                            message.recipientName.equals(selectedRecipientName, ignoreCase = true)
-                        ))
-                    )) ||
-                    (!message.isMine && (
-                        message.senderId == selectedRecipientId ||
-                        (cleanSelectedName.isNotEmpty() && (
-                            message.senderName.equals(cleanSelectedName, ignoreCase = true) ||
-                            message.senderName.equals(selectedRecipientName, ignoreCase = true)
-                        ))
-                    ))
-                )
+                !message.isBroadcast && if (message.isMine) {
+                    message.recipientId == selectedRecipientId
+                } else {
+                    message.senderId == selectedRecipientId && message.recipientId == viewModel.myDeviceId
+                }
             }
         }
     }
@@ -1584,12 +1560,19 @@ fun MessageBubble(message: Message, myDeviceId: String, onLongPress: () -> Unit 
                     // Delivery Status
                     val statusColor = when (message.deliveryStatus) {
                         "SENDING" -> MaterialTheme.colorScheme.secondary // Amber
-                        "SENT" -> MaterialTheme.colorScheme.primary // Signal Green
+                        "SUBMITTED", "SENT" -> MaterialTheme.colorScheme.primary // Link submission only
+                        "NOT_SENT", "KEY_REQUIRED", "TOO_LARGE" -> MaterialTheme.colorScheme.error
                         "RELAYED" -> MaterialTheme.colorScheme.primary // Signal Green
                         else -> textColor.copy(alpha = 0.8f)
                     }
                     Text(
-                        text = message.deliveryStatus,
+                        text = when (message.deliveryStatus) {
+                            "SUBMITTED" -> "SUBMITTED (not confirmed)"
+                            "NOT_SENT" -> "NOT SENT"
+                            "KEY_REQUIRED" -> "KEY REQUIRED"
+                            "TOO_LARGE" -> "TOO LARGE"
+                            else -> message.deliveryStatus
+                        },
                         style = MaterialTheme.typography.labelSmall.copy(
                             fontSize = 8.sp,
                             fontWeight = FontWeight.Bold,

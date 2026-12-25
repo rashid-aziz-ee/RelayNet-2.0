@@ -55,15 +55,22 @@ class MeshService : Service() {
     }
 
     fun startMeshEngine(callback: (MessageEnvelope) -> Unit) {
-        if (meshManager == null) {
+        val manager = meshManager
+        if (manager == null) {
             val myDeviceId = Settings.Secure.getString(contentResolver, Settings.Secure.ANDROID_ID).take(6)
-            meshManager = MeshNetworkManager(this, myDeviceId, callback)
-            meshManager?.startMesh()
+            meshManager = MeshNetworkManager(this, myDeviceId, callback).also {
+                it.startMesh()
+            }
+        } else {
+            // Rebind UI callback cleanly if Activity was recreated while Service stayed alive
+            manager.updateMessageReceivedCallback(callback)
+            manager.restartMesh()
         }
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
         super.onTaskRemoved(rootIntent)
+        meshManager?.stopMesh()
         stopSelf()
     }
 

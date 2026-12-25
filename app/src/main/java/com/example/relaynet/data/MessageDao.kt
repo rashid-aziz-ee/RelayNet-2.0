@@ -20,6 +20,9 @@ interface MessageDao {
     @Query("SELECT messageId FROM messages")
     fun getAllMessageIds(): List<String>
 
+    @Query("UPDATE messages SET deliveryStatus = :status, ttl = :ttl WHERE messageId = :messageId AND isMine = 1")
+    fun updateOutgoingStatus(messageId: String, status: String, ttl: Int)
+
     @Query("SELECT * FROM messages WHERE messageId = :messageId LIMIT 1")
     fun getMessageById(messageId: String): Message?
 
@@ -32,7 +35,7 @@ interface MessageDao {
     fun deleteGroupMessages()
 
     // Delete private 1-on-1 messages with a specific peer
-    @Query("DELETE FROM messages WHERE recipientId = :peerId OR senderId = :peerId")
+    @Query("DELETE FROM messages WHERE isBroadcast = 0 AND (recipientId = :peerId OR senderId = :peerId)")
     fun deleteConversationWithPeer(peerId: String)
 
     // Wipe the whole local chat history

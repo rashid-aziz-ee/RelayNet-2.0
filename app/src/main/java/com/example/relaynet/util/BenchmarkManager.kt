@@ -23,7 +23,6 @@ data class BenchmarkSample(
     val sendTimestamp: Long,
     val echoTimestamp: Long,
     val rttMs: Long,
-    val latencyMs: Long,
     val hops: Int,
     val senderId: String,
     val receiverId: String
@@ -34,9 +33,9 @@ data class BenchmarkSummary(
     val totalSent: Int,
     val totalReceived: Int,
     val packetDeliveryRatio: Float,
-    val minLatencyMs: Long,
-    val maxLatencyMs: Long,
-    val avgLatencyMs: Float,
+    val minRttMs: Long,
+    val maxRttMs: Long,
+    val avgRttMs: Float,
     val csvFilePath: String
 )
 
@@ -56,7 +55,9 @@ class BenchmarkManager(
     private val _lastSummary = MutableStateFlow<BenchmarkSummary?>(null)
     val lastSummary: StateFlow<BenchmarkSummary?> = _lastSummary.asStateFlow()
 
-    private var activeSessionId: String? = null
+    @Volatile private var activeSessionId: String? = null
+    @Volatile private var expectedPeerId: String = ""
+    private val sentElapsed = ConcurrentHashMap<Int, Long>()
     private val sentTimestamps = ConcurrentHashMap<Int, Long>()
     private val receivedSamples = mutableListOf<BenchmarkSample>()
     private var testJob: Job? = null
@@ -72,10 +73,11 @@ class BenchmarkManager(
         testJob = scope.launch {
             val sessionId = UUID.randomUUID().toString().take(6).uppercase()
             activeSessionId = sessionId
-            _isRunning.value = true
+            expectedPeerId = config.targetPeerId
             _lastSummary.value = null
             sentTimestamps.clear()
-            receivedSamples.clear()
+            sentElapsed.clear()
+            synchronized(receivedSamples) { receivedSamples.clear() }
 
             _liveProgress.value = "Starting Benchmark [$sessionId]: 0/${config.totalPackets} sent..."
 
@@ -84,26 +86,28 @@ class BenchmarkManager(
 
                 val now = System.currentTimeMillis()
                 sentTimestamps[seq] = now
+                sentElapsed[seq] = SystemClock.elapsedRealtime()
 
                 // Packet Format: TEST_PING|sessionId|seqNo|sendTimestamp|ttl|totalPackets|targetId|originDeviceId
-                val pingPacket = "TEST_PING|$sessionId|$seq|$now|3|${config.totalPackets}|${config.targetPeerId}|$myDeviceId"
+                val pingPacket = "TEST_PING|$sessionId|$seq|$now|1|${config.totalPackets}|${config.targetPeerId}|$myDeviceId"
                 sendRawPacketLambda(pingPacket)
 
-                val echoCount = receivedSamples.size
+                val echoCount = synchronized(receivedSamples) { receivedSamples.size }
                 _liveProgress.value = "Running [$sessionId]: Sent $seq/${config.totalPackets} | Echoed: $echoCount"
 
                 delay(config.intervalMs)
             }
 
             // Grace period: Wait 2.5s for in-flight multi-hop echoes to return
-            _liveProgress.value = "Awaiting final in-flight echoes..."
+            _liveProgress.value = "Awaiting direct-link echoes..."
             delay(2500)
 
-            finishBenchmark(sessionId, config.totalPackets)
+            if (activeSessionId == sessionId) finishBenchmark(sessionId, config.totalPackets)
         }
     }
 
     fun cancelBenchmark() {
+        activeSessionId = null
         testJob?.cancel()
         testJob = null
         _isRunning.value = false
@@ -133,7 +137,8 @@ class BenchmarkManager(
                 if (targetId.isNotEmpty() && targetId != myDeviceId) return true
 
                 // Calculate hops taken to arrive
-                val hops = maxOf(0, 3 - ttl)
+                if (ttl != 1 || originDeviceId == myDeviceId) return true
+                val hops = 1
                 val echoTimestamp = System.currentTimeMillis()
 
                 // Echo back to originator
@@ -162,14 +167,13 @@ class BenchmarkManager(
                 val latency = rtt / 2
 
                 synchronized(receivedSamples) {
-                    if (receivedSamples.none { it.seqNo == seq }) {
+                    if (sessionId == activeSessionId && receivedSamples.none { it.seqNo == seq }) {
                         val sample = BenchmarkSample(
                             sessionId = sessionId,
                             seqNo = seq,
                             sendTimestamp = sendTimestamp,
                             echoTimestamp = echoTimestamp,
                             rttMs = rtt,
-                            latencyMs = latency,
                             hops = hops,
                             senderId = originDeviceId,
                             receiverId = receiverId
@@ -187,48 +191,52 @@ class BenchmarkManager(
     }
 
     private fun finishBenchmark(sessionId: String, totalSent: Int) {
-        val receivedCount = receivedSamples.size
+        val samples = synchronized(receivedSamples) {
+            activeSessionId = null
+            receivedSamples.toList()
+        }
+        val receivedCount = samples.size
         val pdr = if (totalSent > 0) (receivedCount.toFloat() / totalSent) * 100f else 0f
 
-        val latencies = receivedSamples.map { it.latencyMs }
+        val latencies = samples.map { it.rttMs }
         val minLat = latencies.minOrNull() ?: 0L
         val maxLat = latencies.maxOrNull() ?: 0L
         val avgLat = if (latencies.isNotEmpty()) latencies.average().toFloat() else 0f
 
-        val csvFile = exportToCsv(sessionId, totalSent)
+        val csvFile = exportToCsv(sessionId, totalSent, samples)
 
         val summary = BenchmarkSummary(
             sessionId = sessionId,
             totalSent = totalSent,
             totalReceived = receivedCount,
             packetDeliveryRatio = pdr,
-            minLatencyMs = minLat,
-            maxLatencyMs = maxLat,
-            avgLatencyMs = avgLat,
+            minRttMs = minLat,
+            maxRttMs = maxLat,
+            avgRttMs = avgLat,
             csvFilePath = csvFile.absolutePath
         )
 
         _lastSummary.value = summary
         _isRunning.value = false
-        _liveProgress.value = "Completed! PDR: %.1f%% | Avg Latency: %.1f ms".format(pdr, avgLat)
+        _liveProgress.value = "Completed! Echo ratio: %.1f%% | Avg RTT: %.1f ms".format(pdr, avgLat)
     }
 
-    private fun exportToCsv(sessionId: String, totalSent: Int): File {
+    private fun exportToCsv(sessionId: String, totalSent: Int, samples: List<BenchmarkSample>): File {
         val dateStr = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
         val dir = File(context.getExternalFilesDir(null) ?: context.filesDir, "benchmarks").apply { mkdirs() }
         val file = File(dir, "RelayNet_Benchmark_${sessionId}_$dateStr.csv")
 
         file.printWriter().use { out ->
-            out.println("SessionId,SequenceNo,SendTimestamp,EchoTimestamp,RTT_ms,OneWayLatency_ms,HopCount,SenderId,ReceiverId,Status")
-            val receivedMap = receivedSamples.associateBy { it.seqNo }
+            out.println("SessionId,SequenceNo,SendTimestamp,EchoTimestamp,RTT_ms,HopCount,SenderId,ReceiverId,Status")
+            val receivedMap = samples.associateBy { it.seqNo }
 
             for (seq in 1..totalSent) {
                 val sample = receivedMap[seq]
                 val sendTime = sentTimestamps[seq] ?: 0L
                 if (sample != null) {
-                    out.println("${sample.sessionId},${sample.seqNo},${sample.sendTimestamp},${sample.echoTimestamp},${sample.rttMs},${sample.latencyMs},${sample.hops},${sample.senderId},${sample.receiverId},DELIVERED")
+                    out.println("${sample.sessionId},${sample.seqNo},${sample.sendTimestamp},${sample.echoTimestamp},${sample.rttMs},${sample.hops},${sample.senderId},${sample.receiverId},ECHO_RECEIVED")
                 } else {
-                    out.println("$sessionId,$seq,$sendTime,0,0,0,0,$myDeviceId,,DROPPED")
+                    out.println("$sessionId,$seq,$sendTime,0,0,0,$myDeviceId,,NO_ECHO")
                 }
             }
         }

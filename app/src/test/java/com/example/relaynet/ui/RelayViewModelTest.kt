@@ -45,8 +45,9 @@ class RelayViewModelTest {
         // Default DAO stubs
         every { dao.getAllMessages() } returns flowOf(emptyList())
         coEvery { dao.existsById(any()) } returns false
+        coEvery { dao.getMessageById(any()) } returns null
 
-        viewModel = RelayViewModel(dao, MY_ID, MY_NAME)
+        viewModel = RelayViewModel(dao, MY_ID, MY_NAME, ioDispatcher = testDispatcher)
     }
 
     @After
@@ -133,39 +134,39 @@ class RelayViewModelTest {
     }
 
     @Test
-    fun onMessageReceived_marks_isBroadcast_false_for_normal_message() = runTest {
+    fun onMessageReceived_marks_isBroadcast_true_for_public_normal_message() = runTest {
         val envelope = makeEnvelope(payload = "Normal message")
 
         viewModel.onMessageReceived(envelope)
         advanceUntilIdle()
 
         coVerify {
-            dao.insert(match { !it.isBroadcast })
+            dao.insert(match { it.isBroadcast })
         }
     }
 
     @Test
-    fun onMessageReceived_sets_deliveryStatus_RELAYED_for_incoming() = runTest {
+    fun onMessageReceived_sets_deliveryStatus_DELIVERED_for_local_incoming() = runTest {
         val envelope = makeEnvelope(senderId = "other-device")
 
         viewModel.onMessageReceived(envelope)
         advanceUntilIdle()
 
         coVerify {
-            dao.insert(match { it.deliveryStatus == "RELAYED" })
+            dao.insert(match { it.deliveryStatus == "DELIVERED" })
         }
     }
 
     @Test
     fun onMessageReceived_calculates_hopCount_from_ttl() = runTest {
-        // ttl=2 means 1 hop used (started at 3)
+        // ttl=2 means receiver is at the second physical hop (started at 3)
         val envelope = makeEnvelope(ttl = 2)
 
         viewModel.onMessageReceived(envelope)
         advanceUntilIdle()
 
         coVerify {
-            dao.insert(match { it.hopCount == 1 })
+            dao.insert(match { it.hopCount == 2 })
         }
     }
 
@@ -263,5 +264,36 @@ class RelayViewModelTest {
         coVerify {
             dao.insert(match { it.ttl == 3 && it.hopCount == 0 })
         }
+    }
+
+    @Test
+    fun capturesRecipientBeforeChatSelectionChanges() = runTest {
+        var target = ""
+        viewModel.sendChatRequest = { _, _, recipient, _ -> target = recipient }
+        viewModel.selectRecipient("alice", "Alice")
+        viewModel.onSendMessage("Private")
+        viewModel.selectRecipient("bob", "Bob")
+        advanceUntilIdle()
+        assertEquals("alice", target)
+        verify { dao.insert(match { it.recipientId == "alice" }) }
+    }
+
+    @Test
+    fun sosIsPublicEvenWhenPrivateChatSelected() = runTest {
+        var target = "not-called"
+        viewModel.sendChatRequest = { _, _, recipient, _ -> target = recipient }
+        viewModel.selectRecipient("alice", "Alice")
+        viewModel.sendEmergencySos()
+        advanceUntilIdle()
+        assertEquals("", target)
+        verify { dao.insert(match { it.isBroadcast && it.recipientId.isEmpty() }) }
+    }
+
+    @Test
+    fun disconnectedChatIsNotMarkedSent() = runTest {
+        viewModel.onSendMessage("Offline")
+        advanceUntilIdle()
+        verify { dao.updateOutgoingStatus(any(), "NOT_SENT", 3) }
+        verify(exactly = 0) { dao.insert(match { it.deliveryStatus == "SENT" }) }
     }
 }

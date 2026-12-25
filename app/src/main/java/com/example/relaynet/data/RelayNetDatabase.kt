@@ -15,6 +15,7 @@ abstract class RelayNetDatabase : RoomDatabase() {
 
         fun getDatabase(context: Context): RelayNetDatabase {
             return INSTANCE ?: synchronized(this) {
+                INSTANCE?.let { return@synchronized it }
                 val instance = Room.databaseBuilder(
                     context.applicationContext,
                     RelayNetDatabase::class.java,

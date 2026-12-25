@@ -21,6 +21,7 @@ class MainActivity : ComponentActivity() {
 
     private var meshService: com.example.relaynet.mesh.MeshService? = null
     private var isBound = false
+    private var isBinding = false
     private val PERMISSION_REQUEST_CODE = 101
 
     // Initialize Room Database and DAO
@@ -47,6 +48,7 @@ class MainActivity : ComponentActivity() {
             val binder = service as com.example.relaynet.mesh.MeshService.MeshBinder
             meshService = binder.getService()
             isBound = true
+            isBinding = false
 
             // Start mesh engine through service
             meshService?.startMeshEngine { incomingEnvelope ->
@@ -55,20 +57,17 @@ class MainActivity : ComponentActivity() {
 
             // Bind ViewModel hooks to Service MeshManager
             meshService?.meshManager?.let { meshManager ->
-                viewModel.sendLambdaWithId = { text, msgId ->
-                    val isGlobalSos = text.contains("EMERGENCY BROADCAST")
-                    val isBroadcast = isGlobalSos || viewModel.selectedRecipientId.value.isEmpty()
-                    val recipientId = if (isBroadcast) "" else viewModel.selectedRecipientId.value
-                    val recipientName = if (isBroadcast) "" else viewModel.selectedRecipientName.value
+                viewModel.sendChatRequest = { text, msgId, recipientId, recipientName ->
                     meshManager.broadcastNewMessage(text, myName, recipientId, recipientName, msgId)
                 }
 
+                // PTT signaling carries its own explicit target; it must not inherit the chat selection.
+                viewModel.sendLambdaWithId = { text, msgId ->
+                    val target = pttRecipient(text)
+                    meshManager.broadcastNewMessage(text, myName, target, "", msgId)
+                }
                 viewModel.sendLambda = { text ->
-                    val isGlobalSos = text.contains("EMERGENCY BROADCAST")
-                    val isBroadcast = isGlobalSos || viewModel.selectedRecipientId.value.isEmpty()
-                    val recipientId = if (isBroadcast) "" else viewModel.selectedRecipientId.value
-                    val recipientName = if (isBroadcast) "" else viewModel.selectedRecipientName.value
-                    meshManager.broadcastNewMessage(text, myName, recipientId, recipientName)
+                    meshManager.broadcastNewMessage(text, myName, pttRecipient(text), "")
                 }
 
                 meshManager.onPeersMapChangedCallback = { peersMap ->
@@ -79,8 +78,13 @@ class MainActivity : ComponentActivity() {
                     viewModel.onPeersChanged(peers)
                 }
 
-                // Set initial peers
+                meshManager.onTopologyStatsChangedCallback = { stats ->
+                    viewModel.onTopologyStatsChanged(stats)
+                }
+
+                // Set initial peers and topology telemetry
                 viewModel.onPeersMapChanged(meshManager.getActivePeersMap())
+                viewModel.onTopologyStatsChanged(meshManager.getTopologyStats())
 
                 viewModel.refreshLambda = {
                     meshManager.fullMeshRefresh()
@@ -100,9 +104,23 @@ class MainActivity : ComponentActivity() {
         }
 
         override fun onServiceDisconnected(name: android.content.ComponentName?) {
+            viewModel.sendChatRequest = null
+            viewModel.sendLambdaWithId = null
+            viewModel.sendLambda = null
             meshService = null
             isBound = false
+            isBinding = false
         }
+    }
+
+    private fun pttRecipient(text: String): String {
+        val fields = text.split(':')
+        val index = when (fields.firstOrNull()) {
+            "🎤 PTT_STREAM", "🎤 PTT_STREAM_END" -> 4
+            "📞 PTT_CALL_END" -> 2
+            else -> 3
+        }
+        return fields.getOrNull(index).orEmpty()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -134,27 +152,42 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         if (isBound) {
             meshService?.meshManager?.restartMesh()
-        } else if (checkEssentialPermissions()) {
+        } else if (!isBinding && checkEssentialPermissions()) {
             startAndBindMeshService()
         }
         checkAndWarnLocationService()
     }
 
     private fun startAndBindMeshService() {
+        if (isBound || isBinding) return
+        isBinding = true
         val serviceIntent = android.content.Intent(this, com.example.relaynet.mesh.MeshService::class.java)
         if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
             startForegroundService(serviceIntent)
         } else {
             startService(serviceIntent)
         }
-        bindService(serviceIntent, serviceConnection, android.content.Context.BIND_AUTO_CREATE)
+        isBinding = bindService(serviceIntent, serviceConnection, android.content.Context.BIND_AUTO_CREATE)
     }
 
     override fun onDestroy() {
-        if (isBound) {
+        if (isBound || isBinding) {
+            meshService?.meshManager?.let {
+                it.updateMessageReceivedCallback {}
+                it.onPeersMapChangedCallback = null
+                it.onPeersChangedCallback = null
+                it.onTopologyStatsChangedCallback = null
+                it.onRawPacketReceivedCallback = null
+            }
+            viewModel.cancelBenchmark()
+            viewModel.sendChatRequest = null
+            viewModel.sendLambdaWithId = null
+            viewModel.sendLambda = null
+            viewModel.refreshLambda = null
             unbindService(serviceConnection)
             isBound = false
         }
+        isBinding = false
         super.onDestroy()
     }
 
@@ -175,6 +208,7 @@ class MainActivity : ComponentActivity() {
     private fun getEssentialPermissions(): Array<String> {
         val list = mutableListOf<String>()
         list.add(Manifest.permission.ACCESS_FINE_LOCATION)
+        list.add(Manifest.permission.ACCESS_COARSE_LOCATION)
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             // Android 12+ (API 31+)
