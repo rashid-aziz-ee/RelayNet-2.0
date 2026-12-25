@@ -50,7 +50,7 @@ object Codec2Engine {
     /**
      * Check if hardware native C-compiled library is active
      */
-    fun isNativeDriverActive(): Boolean = isNativeLoaded
+    fun isNativeDriverActive(): Boolean = isNativeLoaded && nativeHandle != 0L
 
     /**
      * Compresses a block of 8kHz 16-bit PCM audio samples into Codec2 binary frames (1200 bps default).

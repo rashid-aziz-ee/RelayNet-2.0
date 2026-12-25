@@ -56,7 +56,7 @@ class LoRaMeshBridge(
      */
     fun startMonitoring() {
         // Ready for USB accessory or USB host manager
-        _connectionState.value = LoRaConnectionState.SCANNING
+        _connectionState.value = LoRaConnectionState.DISCONNECTED
     }
 
     /**
@@ -70,8 +70,8 @@ class LoRaMeshBridge(
         }
 
         // When external ESP32 is attached via USB-CDC or BLE, packet is written to serial stream
-        android.util.Log.d("LoRaMeshBridge", "Simulated LoRa RF TX: $payload [Freq: ${_frequencyMhz.value}MHz, SF: ${_spreadingFactor.value}]")
-        return true
+        android.util.Log.w("LoRaMeshBridge", "LoRa transmission unavailable: hardware driver not implemented")
+        return false
     }
 
     /**
